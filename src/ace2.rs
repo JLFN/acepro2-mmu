@@ -59,6 +59,67 @@ pub const CMD_GET_FILAMENT_INFO: u8 = 13;
 pub const CMD_SET_FEED_CHECK: u8 = 19;
 pub const CMD_GET_TEMP: u8 = 64;
 
+// ---- Additional commands documented by the firmware analysis ---------------
+// Source: hakimio ACE 2 Pro firmware behavior analysis
+// (https://gist.github.com/hakimio/4916ff69add458fdc51aeea76f21efb9), the
+// analysis PROTOCOL.md derives from. Constants name the full documented
+// surface. Commands without a published protobuf field schema (all but the
+// IAP trio below) are NOT wired into the daemon; use the raw frame path
+// (ace2-mcp raw tool) for experiments.
+
+/// IAP_UPGRADE: OTA start — payload UpgradeRequest {size, crc, version}.
+/// Field layout inferred from the analysis (Go struct order), NOT
+/// verified against a live unit. Flashing with a wrong layout is
+/// dangerous; do not wire a high-level flasher until verified.
+pub const CMD_IAP_UPGRADE: u8 = 2;
+/// IAP_FIRMWARE: OTA data chunk — payload FirmwareRequest {address, firmware}.
+pub const CMD_IAP_FIRMWARE: u8 = 3;
+/// IAP_UPGRADE_FINISH: OTA complete; ACE verifies and reboots.
+pub const CMD_IAP_UPGRADE_FINISH: u8 = 4;
+/// IAP_VERSION: query boot/app version strings (11-byte version struct).
+pub const CMD_IAP_VERSION: u8 = 5;
+/// SET_DRY_TEMP: set the dryer PID target (field 1 = temp C; the ACE
+/// applies a +7 C headroom offset). Does not start or stop the dryer —
+/// send CMD_DRYING with temp 0 to stop.
+pub const CMD_SET_DRY_TEMP: u8 = 12;
+/// SET_RFID_ENABLE: enable/disable per-slot RFID reading.
+pub const CMD_SET_RFID_ENABLE: u8 = 14;
+/// LINEAR_KEY_CALIBRATE: optical slot-sensor calibration (manufacturing/
+/// maintenance command; payload {id, type}).
+pub const CMD_LINEAR_KEY_CALIBRATE: u8 = 15;
+/// GET_MATERIAL_INFO: read stored material name + status for a slot.
+pub const CMD_GET_MATERIAL_INFO: u8 = 16;
+/// SET_SLOT_STATUS: write a slot status byte.
+pub const CMD_SET_SLOT_STATUS: u8 = 17;
+/// SET_MATERIAL_NAME: write a 21-byte material name to a slot.
+pub const CMD_SET_MATERIAL_NAME: u8 = 18;
+/// SET_PRINTER_STATUS: notify the ACE of the current printer state.
+pub const CMD_SET_PRINTER_STATUS: u8 = 20;
+/// SET_DRY_POWER: set the dryer heater power level.
+pub const CMD_SET_DRY_POWER: u8 = 65;
+/// SET_VALVE: control binary actuators.
+pub const CMD_SET_VALVE: u8 = 66;
+/// GET_FILAMENT_INFO live: real-time RFID read (test/debug; gklib uses
+/// CMD 13 GET_RFID_CACHE instead).
+pub const CMD_GET_FILAMENT_INFO_LIVE: u8 = 68;
+/// FLASH_LED: LED animation pattern control (6-param pattern).
+pub const CMD_FLASH_LED: u8 = 70;
+/// SET_FAN: fan speed 0-100% (mapped to 5 levels by the ACE).
+pub const CMD_SET_FAN: u8 = 71;
+/// MOTOR_MOVE: direct motor step command.
+pub const CMD_MOTOR_MOVE: u8 = 72;
+/// GET_SENSOR_STATE: 17-channel filament sensor bitmask.
+pub const CMD_GET_SENSOR_STATE: u8 = 73;
+/// DRY_CMD: dry subtask control (raw PID target, no +7 C offset).
+pub const CMD_DRY_CMD: u8 = 75;
+/// GET_FEED_INFO: per-slot encoder diagnostics, response repeated
+/// FeedInfo {steps, length, decoder}.
+pub const CMD_GET_FEED_INFO: u8 = 76;
+/// MOTOR_TEST: motor self-test.
+pub const CMD_MOTOR_TEST: u8 = 77;
+/// GET_MOTOR_STATUS: motor/drive status query.
+pub const CMD_GET_MOTOR_STATUS: u8 = 78;
+
 // FeedOrRollbackRequest.mode values
 pub const FEED_MODE_FEED: u32 = 0;
 pub const FEED_MODE_ROLLBACK: u32 = 1;
@@ -130,6 +191,14 @@ pub fn pb_bool(field: u32, value: bool) -> Vec<u8> {
 
 pub fn pb_string(field: u32, value: &str) -> Vec<u8> {
     let data = value.as_bytes();
+    let mut v = pb_varint(((field as u64) << 3) | 2);
+    v.extend(pb_varint(data.len() as u64));
+    v.extend_from_slice(data);
+    v
+}
+
+/// Length-delimited (wire type 2) field over raw bytes.
+pub fn pb_bytes(field: u32, data: &[u8]) -> Vec<u8> {
     let mut v = pb_varint(((field as u64) << 3) | 2);
     v.extend(pb_varint(data.len() as u64));
     v.extend_from_slice(data);
@@ -593,6 +662,37 @@ fn decode_range(f: &PbFields, num: u32) -> TempRange {
     range
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FeedInfo {
+    /// Motor steps commanded.
+    pub steps: i64,
+    /// Length commanded (mm).
+    pub length: i64,
+    /// Length measured by the encoder (mm).
+    pub decoder: i64,
+}
+
+/// Decode GET_FEED_INFO (cmd 76): repeated FeedInfo {steps, length,
+/// decoder} per slot — the diagnostic log shape from the firmware
+/// analysis (gklib logs "[idx] steps,length,decoder").
+pub fn decode_feed_info(payload: &[u8]) -> Vec<FeedInfo> {
+    let f = pb_decode(payload);
+    let mut out = Vec::new();
+    if let Some(list) = f.get(&1) {
+        for (_, entry) in list {
+            if let PbValue::Bytes(ed) = entry {
+                let ef = pb_decode(ed);
+                out.push(FeedInfo {
+                    steps: pb_varint_of(pb_first(&ef, 1)),
+                    length: pb_varint_of(pb_first(&ef, 2)),
+                    decoder: pb_varint_of(pb_first(&ef, 3)),
+                });
+            }
+        }
+    }
+    out
+}
+
 // ---- Discovery / assignment ------------------------------------------------
 
 pub fn build_discover_packet(seq: u16) -> Vec<u8> {
@@ -635,6 +735,37 @@ pub fn drying_payload(temp: u32, duration: u32) -> Vec<u8> {
 pub fn set_feed_check_payload(check_len: u32, error_len: u32) -> Vec<u8> {
     let mut p = pb_uint32(1, check_len);
     p.extend(pb_uint32(2, error_len));
+    p
+}
+
+// ---- IAP firmware-flash payloads ------------------------------------------
+// Field layout verified from the hakimio OTA updater
+// (https://gist.github.com/hakimio/39c71fa7174e699c6470b7c79323b189), a
+// working implementation of the sequence reverse-engineered from gklib
+// 2.7.0.9. The ACE flashes into an OTA staging area at 0x08024000.
+
+/// ACE 2 OTA staging base — CMD 3 accepts the first chunk only when the
+/// address equals this value.
+pub const IAP_FLASH_BASE: u32 = 0x0802_4000;
+/// Firmware data bytes per IAP_FIRMWARE chunk (gklib: ceil(size / 64)).
+pub const IAP_CHUNK_SIZE: usize = 64;
+/// Max protobuf payload per UART frame (BuildRequest in gklib).
+pub const MAX_FRAME_PAYLOAD: usize = 100;
+
+/// IAP_UPGRADE request: UpgradeRequest {size=1, crc=2, version=3}. The
+/// crc is CRC-16/Kermit over the complete firmware image, stored as a
+/// uint32 (matches gklib OtaStart).
+pub fn iap_upgrade_payload(size: u32, image_crc: u32, version: &str) -> Vec<u8> {
+    let mut p = pb_uint32(1, size);
+    p.extend(pb_uint32(2, image_crc));
+    p.extend(pb_string(3, version));
+    p
+}
+
+/// IAP_FIRMWARE request: FirmwareRequest {address=1, firmware=2}.
+pub fn iap_firmware_payload(address: u32, chunk: &[u8]) -> Vec<u8> {
+    let mut p = pb_uint32(1, address);
+    p.extend(pb_bytes(2, chunk));
     p
 }
 

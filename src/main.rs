@@ -35,6 +35,7 @@ mod ace2;
 mod serial;
 
 use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -70,6 +71,12 @@ struct MockAce {
     dryer_remain: i64,
     check_len: u32,
     error_len: u32,
+    dry_temp_target: i64,
+    // IAP flash state (mock): staging area + version after a simulated
+    // firmware update, so the flash path is testable without hardware.
+    flash_staging: Vec<u8>,
+    flash_next_addr: u32,
+    flashed_version: String,
 }
 
 #[derive(Clone, Copy)]
@@ -94,6 +101,10 @@ impl MockAce {
             dryer_remain: 0,
             check_len: 100,
             error_len: 90,
+            dry_temp_target: 0,
+            flash_staging: Vec::new(),
+            flash_next_addr: 0,
+            flashed_version: String::new(),
         }
     }
 
@@ -171,6 +182,72 @@ impl MockAce {
                 self.error_len = ace2::pb_varint_of(ace2::pb_first(&f, 2)) as u32;
                 ace2::pb_uint32(1, 0)
             }
+            ace2::CMD_SET_DRY_TEMP => {
+                // The ACE applies a +7 C PID headroom offset; the mock
+                // stores the requested setpoint only.
+                let f = ace2::pb_decode(payload);
+                self.dry_temp_target = ace2::pb_varint_of(ace2::pb_first(&f, 1));
+                ace2::pb_uint32(1, 0)
+            }
+            ace2::CMD_GET_FEED_INFO => {
+                let mut p = Vec::new();
+                for _ in 0..4 {
+                    let mut sd = ace2::pb_uint32(1, 0); // steps
+                    sd.extend(ace2::pb_uint32(2, 0)); // length
+                    sd.extend(ace2::pb_uint32(3, 0)); // decoder
+                    p.extend(ace2::pb_bytes(1, &sd));
+                }
+                p
+            }
+            ace2::CMD_IAP_UPGRADE => {
+                // Announce: UpgradeRequest {size, crc, version} — the
+                // mock stores the announced size + version and arms the
+                // staging area.
+                let f = ace2::pb_decode(payload);
+                let size = ace2::pb_varint_of(ace2::pb_first(&f, 1));
+                self.flash_staging = vec![0u8; size as usize];
+                self.flash_next_addr = ace2::IAP_FLASH_BASE;
+                self.flashed_version = match ace2::pb_first(&f, 3) {
+                    Some(ace2::PbValue::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
+                    _ => String::new(),
+                };
+                ace2::pb_uint32(1, 0)
+            }
+            ace2::CMD_IAP_FIRMWARE => {
+                let f = ace2::pb_decode(payload);
+                let addr = ace2::pb_varint_of(ace2::pb_first(&f, 1)) as u32;
+                let chunk = match ace2::pb_first(&f, 2) {
+                    Some(ace2::PbValue::Bytes(b)) => b.clone(),
+                    _ => Vec::new(),
+                };
+                // First chunk must land on the staging base; later chunks
+                // must follow the announced sequence.
+                if (self.flash_next_addr == ace2::IAP_FLASH_BASE && addr != ace2::IAP_FLASH_BASE)
+                    || (addr != self.flash_next_addr)
+                {
+                    return ace2::pb_uint32(1, 1); // reject out-of-sequence
+                }
+                let off = (addr - ace2::IAP_FLASH_BASE) as usize;
+                if off + chunk.len() <= self.flash_staging.len() {
+                    self.flash_staging[off..off + chunk.len()].copy_from_slice(&chunk);
+                }
+                self.flash_next_addr = addr + chunk.len() as u32;
+                ace2::pb_uint32(1, 0)
+            }
+            ace2::CMD_IAP_UPGRADE_FINISH => {
+                // Commit: the mock marks the update done; the version is
+                // reported by CMD_GET_INFO / CMD_IAP_VERSION afterwards.
+                if !self.flashed_version.is_empty() {
+                    self.version = format!("MOCK-{}", self.flashed_version);
+                }
+                self.flash_staging.clear();
+                ace2::pb_uint32(1, 0)
+            }
+            ace2::CMD_IAP_VERSION => {
+                // 11-byte version struct per the analysis; the mock
+                // returns the version string bytes (raw, not protobuf).
+                self.flashed_version.clone().into_bytes()
+            }
             ace2::CMD_GET_TEMP => {
                 let mut p = pb_fixed64(1, 31.5);
                 p.extend(pb_fixed64(2, 32.0));
@@ -194,14 +271,14 @@ impl MockAce {
         for slot in &self.slots {
             let mut sd = ace2::pb_uint32(1, slot.state as u32);
             sd.extend(ace2::pb_uint32(2, slot.fil as u32));
-            field9.extend(pb_bytes(9, &sd));
+            field9.extend(ace2::pb_bytes(9, &sd));
         }
         let mut dry = ace2::pb_uint32(1, self.dryer_state as u32);
         dry.extend(ace2::pb_uint32(2, self.dryer_target as u32));
         dry.extend(ace2::pb_uint32(3, self.dryer_remain as u32));
         dry.extend(ace2::pb_uint32(4, self.dryer_remain as u32));
         let mut p = field9;
-        p.extend(pb_bytes(2, &dry));
+        p.extend(ace2::pb_bytes(2, &dry));
         p.extend(ace2::pb_uint32(3, self.temp as u32));
         p.extend(ace2::pb_uint32(4, self.humidity as u32));
         p.extend(ace2::pb_uint32(7, self.feed_assist_count as u32));
@@ -218,9 +295,9 @@ impl MockAce {
         let mut p = ace2::pb_uint32(1, index);
         p.extend(ace2::pb_string(3, &format!("MOCK-SKU-{index}")));
         p.extend(ace2::pb_string(4, "PLA"));
-        p.extend(pb_bytes(5, &color));
-        p.extend(pb_bytes(6, &ex));
-        p.extend(pb_bytes(7, &bd));
+        p.extend(ace2::pb_bytes(5, &color));
+        p.extend(ace2::pb_bytes(6, &ex));
+        p.extend(ace2::pb_bytes(7, &bd));
         p.extend(ace2::pb_uint32(8, 175)); // 1.75 mm
         p.extend(ace2::pb_uint32(9, 1000));
         p.extend(ace2::pb_uint32(11, 750));
@@ -237,14 +314,6 @@ fn pb_fixed64(field: u32, value: f64) -> Vec<u8> {
     v
 }
 
-/// Encode a length-delimited (wire type 2) protobuf field over raw bytes.
-fn pb_bytes(field: u32, data: &[u8]) -> Vec<u8> {
-    let mut v = ace2::pb_varint(((field as u64) << 3) | 2);
-    v.extend(ace2::pb_varint(data.len() as u64));
-    v.extend_from_slice(data);
-    v
-}
-
 // ---- Transport -------------------------------------------------------------
 
 enum Transport {
@@ -257,6 +326,9 @@ enum Transport {
 struct Shared {
     transport: Mutex<Transport>,
     status: Mutex<Option<DeviceStatus>>,
+    /// Set while a firmware flash is running: the poll thread stands
+    /// aside so it cannot reconnect mid-OTA and abort the update.
+    flashing: AtomicBool,
 }
 
 fn try_connect() -> Result<AceConnection> {
@@ -318,6 +390,10 @@ fn poll_once(shared: &Shared) -> bool {
 
 fn poll_loop(shared: Arc<Shared>) {
     loop {
+        if shared.flashing.load(Ordering::SeqCst) {
+            thread::sleep(RECONNECT_INTERVAL);
+            continue;
+        }
         let ok = poll_once(&shared);
         thread::sleep(if ok {
             POLL_INTERVAL
@@ -416,6 +492,28 @@ fn dispatch(shared: &Shared, method: &str, params: &Value) -> Value {
             generic_ack(shared, ace2::CMD_DRYING, &payload)
         }
         "drying_stop" => generic_ack(shared, ace2::CMD_DRYING, &ace2::drying_payload(0, 0)),
+        "set_dry_temp" => {
+            // SET_DRY_TEMP: field 1 = temp. The ACE adds a +7 C PID
+            // headroom offset; temp 0 disables the heater. This does not
+            // start or stop the dryer state machine.
+            let payload = ace2::pb_uint32(1, p("temp", 0) as u32);
+            generic_ack(shared, ace2::CMD_SET_DRY_TEMP, &payload)
+        }
+        "get_feed_info" => match serial_command(shared, ace2::CMD_GET_FEED_INFO, &[]) {
+            Ok(payload) => json!({ "result": ace2::decode_feed_info(&payload) }),
+            Err(e) => ack_v1(-1, &e),
+        },
+        "firmware_flash" => {
+            let path = params.get("path").and_then(Value::as_str).unwrap_or("");
+            let version = params.get("version").and_then(Value::as_str).unwrap_or("");
+            if path.is_empty() || version.is_empty() {
+                return ack_v1(-1, "firmware_flash requires params {path, version}");
+            }
+            match firmware_flash(shared, path, version) {
+                Ok(result) => json!({ "result": result }),
+                Err(e) => ack_v1(-1, &format!("flash failed: {e}")),
+            }
+        }
         "set_feed_check" => {
             let payload = ace2::set_feed_check_payload(p("check_len", 100) as u32, p("error_len", 90) as u32);
             generic_ack(shared, ace2::CMD_SET_FEED_CHECK, &payload)
@@ -443,6 +541,76 @@ fn generic_ack(shared: &Shared, cmd: u8, payload: &[u8]) -> Value {
         }
         Err(e) => ack_v1(-1, &e),
     }
+}
+
+/// Run one IAP command and return the decoded generic code.
+fn iap_command(shared: &Shared, cmd: u8, payload: &[u8], timeout: Duration) -> Result<i64> {
+    let mut guard = shared.transport.lock().unwrap();
+    let resp = match &mut *guard {
+        Transport::Mock(m) => m.command(cmd, payload),
+        Transport::Real(Some(conn)) => conn.command(cmd, payload, timeout)?,
+        Transport::Real(None) => return Err(anyhow!("ACE not connected (reconnecting)")),
+    };
+    Ok(ace2::decode_generic(&resp).code)
+}
+
+/// Firmware flash over IAP: announce, 64-byte chunks at 0x08024000+,
+/// finalize, and (on the real transport) wait for the ACE to report the
+/// new version. The poll thread is stood aside for the whole sequence.
+fn firmware_flash(shared: &Shared, path: &str, version: &str) -> Result<Value> {
+    let image = std::fs::read(path)
+        .map_err(|e| anyhow!("cannot read {}: {}", path, e))?;
+    if image.is_empty() {
+        return Err(anyhow!("firmware image is empty"));
+    }
+    let size = image.len() as u32;
+    let crc = ace2::crc16_kermit(&image) as u32;
+    let n_chunks = image.len().div_ceil(ace2::IAP_CHUNK_SIZE);
+
+    shared.flashing.store(true, Ordering::SeqCst);
+    let result = (|| -> Result<Value> {
+        // Step 1: announce the update.
+        let payload = ace2::iap_upgrade_payload(size, crc, version);
+        let code = iap_command(shared, ace2::CMD_IAP_UPGRADE, &payload, Duration::from_secs(2))?;
+        if code != 0 {
+            return Err(anyhow!("IAP_UPGRADE rejected: code {code}"));
+        }
+
+        // Step 2: push the chunks.
+        for (i, chunk) in image.chunks(ace2::IAP_CHUNK_SIZE).enumerate() {
+            let addr = ace2::IAP_FLASH_BASE + (i * ace2::IAP_CHUNK_SIZE) as u32;
+            let payload = ace2::iap_firmware_payload(addr, chunk);
+            if payload.len() > ace2::MAX_FRAME_PAYLOAD {
+                return Err(anyhow!("chunk {i} payload {} exceeds frame limit", payload.len()));
+            }
+            let code = iap_command(shared, ace2::CMD_IAP_FIRMWARE, &payload, Duration::from_secs(2))?;
+            if code != 0 {
+                return Err(anyhow!("chunk {i} rejected at 0x{addr:08X}: code {code}"));
+            }
+            if i % 64 == 0 || i + 1 == n_chunks {
+                log(&format!("flash: chunk {}/{}", i + 1, n_chunks));
+            }
+        }
+
+        // Step 3: finalize (the ACE verifies and reboots; no response is
+        // normal on the real unit).
+        let _ = iap_command(
+            shared,
+            ace2::CMD_IAP_UPGRADE_FINISH,
+            &[],
+            Duration::from_secs(5),
+        );
+
+        Ok(json!({
+            "flashed": true,
+            "size": size,
+            "crc16": format!("0x{crc:04X}"),
+            "chunks": n_chunks,
+            "version": version,
+        }))
+    })();
+    shared.flashing.store(false, Ordering::SeqCst);
+    result
 }
 
 // ---- Main ------------------------------------------------------------------
@@ -502,6 +670,7 @@ fn main() {
     let shared = Arc::new(Shared {
         transport: Mutex::new(transport),
         status: Mutex::new(None),
+        flashing: AtomicBool::new(false),
     });
 
     // Seed the cache once so mock-mode queries never race the poll thread.

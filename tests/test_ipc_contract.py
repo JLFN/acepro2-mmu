@@ -135,10 +135,33 @@ def main():
         ("update_unwinding_speed", {"index": 0, "speed": 30}),
         ("drying", {"temp": 55, "duration": 240}),
         ("drying_stop", {}),
+        ("set_dry_temp", {"temp": 50}),
         ("set_feed_check", {"check_len": 120, "error_len": 80}),
     ]:
         ack = daemon.response(method, params)
         check("ack %s" % method, ack.get("code") == 0, str(ack))
+
+    # Query: get_feed_info returns one entry per slot with the
+    # documented steps/length/decoder fields.
+    feed = daemon.response("get_feed_info")["result"]
+    check("get_feed_info 4 entries", len(feed) == 4, str(feed))
+    for entry in feed:
+        check("get_feed_info fields", all(k in entry for k in ("steps", "length", "decoder")), str(entry))
+
+    # Firmware flash (mock): announce -> chunks -> finish updates the
+    # reported version, proving the IAP sequence round-trips.
+    import tempfile
+    fw_path = os.path.join(tempfile.gettempdir(), "acepro2-mmu-contract-test.bin")
+    with open(fw_path, "wb") as f:
+        f.write(bytes((i * 7) & 0xFF for i in range(300)))
+    before = daemon.response("get_info")["result"]
+    check("flash: version before", before["version"] == "MOCK-1.1.31", str(before))
+    flash = daemon.response("firmware_flash", {"path": fw_path, "version": "1.2.99"})
+    check("flash: result flashed", flash["result"].get("flashed") is True, str(flash))
+    check("flash: 5 chunks", flash["result"].get("chunks") == 5, str(flash))
+    after = daemon.response("get_info")["result"]
+    check("flash: version after", after["version"] == "MOCK-1.2.99", str(after))
+    os.unlink(fw_path)
 
     # Errors: unknown method and malformed JSON.
     err = daemon.response("no_such_method")

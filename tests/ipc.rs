@@ -149,3 +149,47 @@ fn get_temp_and_filament_info_shapes() {
     assert_eq!(r["type"], "PLA");
     assert_eq!(r["colors"][0].as_array().unwrap().len(), 4);
 }
+
+#[test]
+fn set_dry_temp_and_feed_info_shapes() {
+    let mut d = Daemon::spawn();
+    let ack = d.response("set_dry_temp", json!({"temp": 50}));
+    assert_eq!(ack["code"], 0, "set_dry_temp ack: {ack}");
+
+    let feed = d.response("get_feed_info", json!({}));
+    let r = &feed["result"];
+    let entries = r.as_array().expect("feed info array");
+    assert_eq!(entries.len(), 4, "one entry per slot");
+    for entry in entries {
+        assert!(entry["steps"].is_number(), "steps field: {entry}");
+        assert!(entry["length"].is_number(), "length field: {entry}");
+        assert!(entry["decoder"].is_number(), "decoder field: {entry}");
+    }
+}
+
+#[test]
+fn firmware_flash_updates_mock_version() {
+    // Build a small fake image (300 bytes) in a temp dir.
+    let dir = std::env::temp_dir().join("acepro2-mmu-ipc-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let fw_path = dir.join("test_fw.bin");
+    let image: Vec<u8> = (0..300u32).map(|i| ((i * 7) & 0xFF) as u8).collect();
+    std::fs::write(&fw_path, &image).unwrap();
+
+    let mut d = Daemon::spawn();
+    let before = d.response("get_info", json!({}));
+    assert_eq!(before["result"]["version"], "MOCK-1.1.31");
+
+    let flash = d.response(
+        "firmware_flash",
+        json!({"path": fw_path.to_str().unwrap(), "version": "1.2.99"}),
+    );
+    assert!(flash["result"]["flashed"] == json!(true), "flash result: {flash}");
+    assert_eq!(flash["result"]["size"], 300);
+    assert_eq!(flash["result"]["chunks"], 5, "ceil(300 / 64)");
+    assert!(flash["result"]["crc16"].as_str().unwrap().starts_with("0x"));
+
+    let after = d.response("get_info", json!({}));
+    assert_eq!(after["result"]["version"], "MOCK-1.2.99");
+    std::fs::remove_dir_all(&dir).ok();
+}

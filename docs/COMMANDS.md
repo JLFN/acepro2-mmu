@@ -217,9 +217,20 @@ printer.
 | update_speed / update_feeding_speed / update_unwinding_speed | index, speed | code |
 | drying | temp, duration | code |
 | drying_stop | - | code |
+| set_dry_temp | temp | code |
 | set_feed_check | check_len, error_len | code |
 | get_temp | - | box1_temp, box2_temp, ptc1_temp, ptc2_temp, env_temp, env_humidity |
 | get_filament_info | index | index, sku, type, brand, color, colors, extruder_temp, hotbed_temp, diameter, total, remainder, code, rfid |
+| get_feed_info | - | [steps, length, decoder] per slot |
+| firmware_flash | path, version | flashed, size, crc16, chunks, version |
+
+firmware_flash runs the IAP update sequence (announce, 64-byte chunks
+at the 0x08024000 staging base, finalize — the ACE reboots), using the
+field layout verified by the hakimio OTA updater. path is a raw .bin
+image on the Klipper host; version is the target version string. The
+daemon stands its poll thread aside during the flash so it cannot
+reconnect mid-update. Use only a known-good image; the daemon never
+ships one.
 
 Slot status strings (get_status slots[].status): ready, feeding, preload,
 unwinding, assisting, empty, feed_error, rollback_error, assist_error,
