@@ -1,6 +1,35 @@
-import serial, time, logging, json, queue, traceback, os
-from serial import SerialException
-from . import ace2_protocol
+# acepro2-mmu — Klipper shim for the Anycubic ACE 2 Pro
+# Copyright (C) 2026  acepro2-mmu contributors
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, version 3 of the License.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+# This is the mandated Klipper binding: Klipper loads klippy/extras as
+# Python, so this thin shim stays in klippy/extras and spawns the Rust
+# daemon (acepro2-mmu), which owns the serial connection, the protobuf
+# protocol, the poll cache and the reconnect loop. IPC is stdio JSON
+# lines; the v1-dict shapes are pinned by docs/COMMANDS.md section 3
+# and tests/test_ipc_contract.py. Port of ACEPROSV08/extras/ace.py
+# minus the serial/protocol layer.
+
+import json
+import logging
+import os
+import queue
+import shutil
+import subprocess
+import threading
+import time
+import traceback
 
 # /dev/serial/by-id vendor prefixes of the CH340/CH343 USB-to-RS485
 # adapters used to talk to the ACE 2 Pro (1a86 = WCH CH340/CH343,
@@ -31,7 +60,7 @@ def _default_status_callback(self, response):
 class BunnyAce:
     def __init__(self, config):
         self._connected = False
-        self._serial = None
+        self._daemon = None
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
         self.gcode = self.printer.lookup_object('gcode')
@@ -41,14 +70,15 @@ class BunnyAce:
         self.variables = self.printer.lookup_object('save_variables').allVariables
 
         # ACE 2 Pro only: the unit is reached over a CH340/CH343
-        # USB-to-RS485 adapter at 230400 baud. Prefer the configured
-        # serial path, otherwise auto-detect the adapter by-id.
-        configured_serial = config.get('serial', None)
-        self.serial_name = (configured_serial or _find_ace2_port()
-                            or '/dev/ttyUSB0')
-        self.baud = ace2_protocol.BAUD
-        logging.info('ACE: ACE 2 Pro on %s @ %d baud',
+        # USB-to-RS485 adapter at 230400 baud; the Rust daemon owns the
+        # serial side. serial is only passed through for diagnostics /
+        # explicit pinning (the daemon auto-detects by-id).
+        self.serial_name = config.get('serial', None) or _find_ace2_port() or 'auto'
+        self.baud = 230400
+        logging.info('ACE: ACE 2 Pro daemon target %s @ %d baud',
                      self.serial_name, self.baud)
+        self.binary = config.get('binary', 'acepro2-mmu')
+
         extruder_sensor_pin = config.get('extruder_sensor_pin', None)
         toolhead_sensor_pin = config.get('toolhead_sensor_pin', None)
         self.feed_speed = config.getint('feed_speed', 50)
@@ -56,24 +86,22 @@ class BunnyAce:
         self.toolchange_retract_length = config.getint('toolchange_retract_length', 150)
         self.toolchange_load_length = config.getint('toolchange_load_length', 630)
         self.toolhead_sensor_to_nozzle_length = config.getint('toolhead_sensor_to_nozzle', 0)
-        # self.extruder_to_blade_length = config.getint('extruder_to_blade', None)
         self.bowden_tube_length = config.getint('bowden_tube_length', 1000)
 
         self.max_dryer_temperature = config.getint('max_dryer_temperature', 55)
 
         # Endless spool configuration - load from persistent variables if available
         saved_endless_spool_enabled = self.variables.get('ace_endless_spool_enabled', False)
-        
+
         self.endless_spool_enabled = config.getboolean('endless_spool', saved_endless_spool_enabled)
         self.endless_spool_in_progress = False
         self.endless_spool_runout_detected = False
 
+        # Park-to-toolhead hit count is hardcoded (matches the reference
+        # driver; park_hit_count is NOT a config option - Klipper errors
+        # on unread [ace] options).
         self.park_hit_count = 5
         self._feed_assist_index = -1
-        # v2 transport state (ACE 2 Pro)
-        self._v2_seq = 0
-        self._v2_callback_map = {}
-        self._v2_rx_buf = bytearray()
         self.feed_check_len = config.getint('feed_check_len', 100)
         self.feed_check_error_len = config.getint('feed_check_error_len', 90)
         self._last_assist_count = 0
@@ -99,34 +127,10 @@ class BunnyAce:
             'feed_assist_count': 0,
             'cont_assist_time': 0.0,
             'slots': [
-                {
-                    'index': 0,
-                    'status': 'empty',
-                    'sku': '',
-                    'type': '',
-                    'color': [0, 0, 0]
-                },
-                {
-                    'index': 1,
-                    'status': 'empty',
-                    'sku': '',
-                    'type': '',
-                    'color': [0, 0, 0]
-                },
-                {
-                    'index': 2,
-                    'status': 'empty',
-                    'sku': '',
-                    'type': '',
-                    'color': [0, 0, 0]
-                },
-                {
-                    'index': 3,
-                    'status': 'empty',
-                    'sku': '',
-                    'type': '',
-                    'color': [0, 0, 0]
-                }
+                {'index': 0, 'status': 'empty', 'sku': '', 'type': '', 'color': [0, 0, 0]},
+                {'index': 1, 'status': 'empty', 'sku': '', 'type': '', 'color': [0, 0, 0]},
+                {'index': 2, 'status': 'empty', 'sku': '', 'type': '', 'color': [0, 0, 0]},
+                {'index': 3, 'status': 'empty', 'sku': '', 'type': '', 'color': [0, 0, 0]},
             ]
         }
 
@@ -138,6 +142,12 @@ class BunnyAce:
             self.inventory = [
                 {"status": "empty", "color": [0, 0, 0], "material": "", "temp": 0} for _ in range(4)
             ]
+
+        self._create_mmu_sensor(config, extruder_sensor_pin, "extruder_sensor")
+        self._create_mmu_sensor(config, toolhead_sensor_pin, "toolhead_sensor")
+        self.printer.register_event_handler('klippy:ready', self._handle_ready)
+        self.printer.register_event_handler('klippy:disconnect', self._handle_disconnect)
+
         # Register inventory commands
         self.gcode.register_command(
             'ACE_SET_SLOT', self.cmd_ACE_SET_SLOT,
@@ -147,11 +157,6 @@ class BunnyAce:
             'ACE_QUERY_SLOTS', self.cmd_ACE_QUERY_SLOTS,
             desc="Query all slot inventory as JSON"
         )
-
-        self._create_mmu_sensor(config, extruder_sensor_pin, "extruder_sensor")
-        self._create_mmu_sensor(config, toolhead_sensor_pin, "toolhead_sensor")
-        self.printer.register_event_handler('klippy:ready', self._handle_ready)
-        self.printer.register_event_handler('klippy:disconnect', self._handle_disconnect)
         self.gcode.register_command(
             'ACE_DEBUG', self.cmd_ACE_DEBUG,
             desc='self.cmd_ACE_DEBUG_help')
@@ -168,14 +173,23 @@ class BunnyAce:
             'ACE_DISABLE_FEED_ASSIST', self.cmd_ACE_DISABLE_FEED_ASSIST,
             desc=self.cmd_ACE_DISABLE_FEED_ASSIST_help)
         self.gcode.register_command(
+            'ACE_CHANGE_TOOL', self.cmd_ACE_CHANGE_TOOL,
+            desc=self.cmd_ACE_CHANGE_TOOL_help)
+        self.gcode.register_command(
             'ACE_FEED', self.cmd_ACE_FEED,
             desc=self.cmd_ACE_FEED_help)
         self.gcode.register_command(
             'ACE_RETRACT', self.cmd_ACE_RETRACT,
             desc=self.cmd_ACE_RETRACT_help)
         self.gcode.register_command(
-            'ACE_CHANGE_TOOL', self.cmd_ACE_CHANGE_TOOL,
-            desc=self.cmd_ACE_CHANGE_TOOL_help)
+            'ACE_GET_CURRENT_INDEX', self.cmd_ACE_GET_CURRENT_INDEX,
+            desc=self.cmd_ACE_GET_CURRENT_INDEX_help)
+        self.gcode.register_command(
+            'ACE_CHANGE_SPOOL', self.cmd_ACE_CHANGE_SPOOL,
+            desc=self.cmd_ACE_CHANGE_SPOOL_help)
+        self.gcode.register_command(
+            'ACE_SAVE_INVENTORY', self.cmd_ACE_SAVE_INVENTORY,
+            desc=self.cmd_ACE_SAVE_INVENTORY_help)
         self.gcode.register_command(
             'ACE_ENABLE_ENDLESS_SPOOL', self.cmd_ACE_ENABLE_ENDLESS_SPOOL,
             desc=self.cmd_ACE_ENABLE_ENDLESS_SPOOL_help)
@@ -186,92 +200,123 @@ class BunnyAce:
             'ACE_ENDLESS_SPOOL_STATUS', self.cmd_ACE_ENDLESS_SPOOL_STATUS,
             desc=self.cmd_ACE_ENDLESS_SPOOL_STATUS_help)
         self.gcode.register_command(
-            'ACE_SAVE_INVENTORY', self.cmd_ACE_SAVE_INVENTORY,
-            desc=self.cmd_ACE_SAVE_INVENTORY_help)
-        self.gcode.register_command(
             'ACE_TEST_RUNOUT_SENSOR', self.cmd_ACE_TEST_RUNOUT_SENSOR,
             desc=self.cmd_ACE_TEST_RUNOUT_SENSOR_help)
-        self.gcode.register_command(
-            'ACE_CHANGE_SPOOL', self.cmd_ACE_CHANGE_SPOOL,
-            desc=self.cmd_ACE_CHANGE_SPOOL_help)
-        self.gcode.register_command(
-            'ACE_GET_CURRENT_INDEX', self.cmd_ACE_GET_CURRENT_INDEX,
-            desc=self.cmd_ACE_GET_CURRENT_INDEX_help)
         self.gcode.register_command(
             'ACE_GET_TEMP', self.cmd_ACE_GET_TEMP,
             desc=self.cmd_ACE_GET_TEMP_help)
 
+    # ---- daemon transport ---------------------------------------------------
 
-    def _reader(self, eventtime):
+    def _start_daemon(self):
+        """Spawn the Rust daemon (or find it on PATH) and start the
+        reader thread. Returns True on success."""
+        binary = self.binary
+        if not os.path.isabs(binary):
+            found = shutil.which(binary)
+            if found is None:
+                logging.info("ACE: daemon binary '%s' not on PATH", binary)
+                return False
+            binary = found
         try:
-            raw_bytes = self._serial.read(size=4096)
-        except SerialException:
-            self.gcode.respond_info("Unable to communicate with the ACE 2 PRO" + traceback.format_exc())
-            self._serial_disconnect()
-            self.connect_timer = self.reactor.register_timer(self._connect, self.reactor.NOW)
-            return self.reactor.NEVER
-
-        if raw_bytes:
-            self._v2_rx_buf.extend(raw_bytes)
-        else:
-            return eventtime + 0.1
-
-        packets, self._v2_rx_buf = ace2_protocol.parse_stream(self._v2_rx_buf)
-        for p in packets:
-            if not p['is_resp']:
-                continue
-            entry = self._v2_callback_map.pop(p['seq'], None)
-            if entry is None:
-                continue
-            callback, decoder = entry
-            try:
-                response = (decoder(p['payload'])
-                            if decoder else {'code': 0, 'msg': ''})
-            except Exception as e:
-                logging.error('ACE: decode error for cmd 0x%02X: %s',
-                              p['cmd'], e)
-                response = {'code': 0, 'msg': ''}
-            response['id'] = p['seq']
-            if callback:
-                try:
-                    callback(self, response)
-                except Exception as e:
-                    logging.error('ACE: callback error: %s\n%s',
-                                  e, traceback.format_exc())
-        return eventtime + 0.1
-
-    def _next_v2_seq(self):
-        self._v2_seq = (self._v2_seq % 0xFFFE) + 1
-        return self._v2_seq
-
-    def _send_request(self, request, callback):
-        """Send a v1-style request through the ACE 2 Pro protobuf transport.
-
-        The callback, if set, receives a v1-shaped response dict so that
-        code paths shared across the driver (status polling, drying
-        callbacks, feed assist) do not need to change.
-        """
-        if not self._connected or not self._serial:
-            return
-        encoded = ace2_protocol.encode_v1_request(request)
-        if encoded is None:
-            logging.info("ACE: dropped unsupported method '%s'",
-                         request.get('method'))
-            return
-        cmd, payload, decoder = encoded
-        seq = self._next_v2_seq()
-        self._v2_callback_map[seq] = (callback, decoder)
-        try:
-            self._serial.write(
-                ace2_protocol.build_packet(cmd, payload, seq=seq))
+            self._daemon = subprocess.Popen(
+                [binary],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=1,
+                text=True,
+            )
         except Exception as e:
-            logging.error("ACE: serial write failed, disconnecting: %s",
-                          str(e))
-            self._v2_callback_map.pop(seq, None)
-            self._connected = False
+            logging.info("ACE: failed to start daemon: %s", e)
+            self._daemon = None
+            return False
+        self._incoming = queue.Queue()
+        self._pending = {}
+        self._seq = 0
+        self._writer_lock = threading.Lock()
+        self._reader_thread = threading.Thread(
+            target=self._reader_loop, args=(), daemon=True)
+        self._reader_thread.start()
+        self._connected = True
+        logging.info("ACE: daemon started (%s)", binary)
+        return True
+
+    def _reader_loop(self):
+        """Reader thread: parse daemon stdout lines and enqueue responses.
+        It never touches Klipper APIs; the reactor timer dispatches."""
+        try:
+            for line in self._daemon.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                self._incoming.put(msg)
+        except Exception as e:
+            logging.info("ACE: daemon reader ended: %s", e)
+        self._daemon_ended()
+
+    def _daemon_ended(self):
+        """The daemon process is gone. Drop pending callbacks, mark
+        disconnected, and schedule a restart (the daemon itself
+        reconnects to the ACE, so this is just process-level restart)."""
+        self._connected = False
+        self._pending = {}
+        self.gcode.respond_info("ACE: daemon exited; reconnecting")
+        self.reactor.register_timer(self._connect, self.reactor.NOW)
+
+    def _connect(self, eventtime):
+        if self._connected:
+            return self.reactor.NEVER
+        if self._daemon is not None and self._daemon.poll() is None:
+            # Process alive but reader ended (should not happen); wait.
+            return eventtime + 1.
+        if self._start_daemon():
+            self.send_request(
+                request={'method': 'set_feed_check',
+                         'params': {'check_len': self.feed_check_len,
+                                    'error_len': self.feed_check_error_len}},
+                callback=None)
+            self.send_request(request={'method': 'get_info'},
+                              callback=lambda self, response: self.gcode.respond_info(str(response)))
+            # Re-enable feed assist for the saved index on reconnect.
+            ace_current_index = self.variables.get('ace_current_index', -1)
+            if ace_current_index != -1:
+                self.gcode.respond_info(
+                    'ACE: Re-enabling feed assist on reconnect for index %d'
+                    % ace_current_index)
+                self._enable_feed_assist(ace_current_index)
+            self.writer_timer = self.reactor.register_timer(self._writer, self.reactor.NOW)
+            self.response_timer = self.reactor.register_timer(self._process_responses, self.reactor.NOW)
+            return self.reactor.NEVER
+        return eventtime + 1.
+
+    def _process_responses(self, eventtime):
+        """Drain the incoming response queue on the reactor thread and
+        invoke the matching callbacks (thread-safe dispatch)."""
+        while True:
+            try:
+                msg = self._incoming.get_nowait()
+            except queue.Empty:
+                break
+            callback = self._pending.pop(msg.get('id'), None)
+            if callback is None:
+                continue
+            response = msg.get('response')
+            try:
+                if callback:
+                    callback(self, response)
+            except Exception as e:
+                logging.error('ACE: callback error: %s\n%s', e, traceback.format_exc())
+        return eventtime + 0.05
 
     def _writer(self, eventtime):
         try:
+            if not self._connected or self._daemon is None:
+                return eventtime + 0.5
             if not self._queue.empty():
                 task = self._queue.get()
                 if task is not None:
@@ -280,46 +325,59 @@ class BunnyAce:
             else:
                 self._send_request(
                     {'method': 'get_status'}, _default_status_callback)
-        except serial.serialutil.SerialException as e:
-            logging.info('ACE error: ' + traceback.format_exc())
-            self.gcode.respond_info('Try reconnecting')
-            self._serial_disconnect()
-            self.connect_timer = self.reactor.register_timer(self._connect, self.reactor.NOW)
-            return self.reactor.NEVER
         except Exception as e:
-            self.gcode.respond_info(str(e))
             logging.info('ACE: Write error ' + str(e))
         return eventtime + 0.5
 
+    def _send_request(self, request, callback):
+        """Write one v1-style request as a JSON line to the daemon."""
+        if not self._connected or self._daemon is None:
+            return
+        self._seq = (self._seq % 0xFFFFFFFE) + 1
+        req_id = self._seq
+        line = json.dumps({"id": req_id, "method": request.get('method'),
+                           "params": request.get('params') or {}})
+        with self._writer_lock:
+            try:
+                self._daemon.stdin.write(line + "\n")
+                self._daemon.stdin.flush()
+            except Exception as e:
+                logging.error("ACE: daemon write failed, restarting: %s", str(e))
+                self._daemon.kill()
+                self._daemon_ended()
+                return
+        if callback is not None:
+            self._pending[req_id] = callback
+
     def _handle_ready(self):
         self.toolhead = self.printer.lookup_object('toolhead')
-        logging.info('ACE: Connecting to ' + self.serial_name)
-        # We can catch timing where ACE reboots itself when no data is available from host. We're avoiding it with this hack
-        self._connected = False
         self._queue = queue.Queue()
         self._main_queue = queue.Queue()
         self.connect_timer = self.reactor.register_timer(self._connect, self.reactor.NOW)
         # Start endless spool monitoring timer
         if hasattr(self, 'endless_spool_enabled'):
-            self.endless_spool_timer = self.reactor.register_timer(self._endless_spool_monitor, self.reactor.NOW)
-            # Hook into gcode move events for broader extruder monitoring
+            self.endless_spool_timer = self.reactor.register_timer(
+                self._endless_spool_monitor, self.reactor.NOW)
             self.printer.register_event_handler('toolhead:move', self._on_toolhead_move)
 
-
     def _handle_disconnect(self):
-        logging.info('ACE: Closing connection to ' + self.serial_name)
-        self._serial.close()
+        if self._daemon is not None:
+            try:
+                self._daemon.kill()
+                self._daemon.wait(timeout=2)
+            except Exception:
+                pass
         self._connected = False
-        self.reactor.unregister_timer(self.writer_timer)
-        self.reactor.unregister_timer(self.reader_timer)
-        # Stop endless spool monitoring
+        if hasattr(self, 'writer_timer'):
+            self.reactor.unregister_timer(self.writer_timer)
+        if hasattr(self, 'response_timer'):
+            self.reactor.unregister_timer(self.response_timer)
         if hasattr(self, 'endless_spool_timer'):
             self.reactor.unregister_timer(self.endless_spool_timer)
-
         self._queue = None
         self._main_queue = None
 
-    def dwell(self, delay = 1.):
+    def dwell(self, delay=1.):
         currTs = self.reactor.monotonic()
         self.reactor.pause(currTs + delay)
 
@@ -336,7 +394,6 @@ class BunnyAce:
         pos = self.toolhead.get_position()
         pos[3] += length
         self.toolhead.move(pos, speed)
-        
         return pos[3]
 
     def _endless_spool_monitor(self, eventtime):
@@ -344,59 +401,42 @@ class BunnyAce:
         if not self.endless_spool_enabled or self._park_in_progress or self.endless_spool_in_progress:
             return eventtime + 0.1
 
-        # Only monitor if we have an active tool and we're not already in runout state
         current_tool = self.variables.get('ace_current_index', -1)
         if current_tool == -1:
             return eventtime + 0.1
 
-        # Check if we're currently printing - be more aggressive about detecting print state
         try:
-            # Check multiple indicators that we might be printing
             toolhead = self.printer.lookup_object('toolhead')
             print_stats = self.printer.lookup_object('print_stats', None)
-            
+
             is_printing = False
-            
-            # Method 1: Check if toolhead is moving
             if hasattr(toolhead, 'get_status'):
                 toolhead_status = toolhead.get_status(eventtime)
                 if 'homed_axes' in toolhead_status and toolhead_status['homed_axes']:
                     is_printing = True
-            
-            # Method 2: Check print stats if available
             if print_stats:
                 stats = print_stats.get_status(eventtime)
                 if stats.get('state') in ['printing']:
                     is_printing = True
-            
-            # Method 3: Check idle timeout state
             try:
                 printer_idle = self.printer.lookup_object('idle_timeout')
                 idle_state = printer_idle.get_status(eventtime)['state']
-                if idle_state in ['Printing', 'Ready']:  # Ready means potentially printing
+                if idle_state in ['Printing', 'Ready']:
                     is_printing = True
-            except:
-                # If idle_timeout doesn't exist, assume we might be printing
+            except Exception:
                 is_printing = True
 
-            # Always check for runout if endless spool is enabled and we have an active tool
-            # Don't rely only on print state detection
             if current_tool >= 0:
                 self._endless_spool_runout_handler()
-            
-            # Adjust monitoring frequency based on state
+
             if is_printing:
-                return eventtime + 0.05  # Check every 50ms during printing
-            else:
-                return eventtime + 0.2   # Check every 200ms when idle
-                
+                return eventtime + 0.05
+            return eventtime + 0.2
         except Exception as e:
-            logging.info(f'ACE: Endless spool monitor error: {str(e)}')
+            logging.info('ACE: Endless spool monitor error: %s', str(e))
             return eventtime + 0.1
 
     def _on_toolhead_move(self, print_time, newpos, oldpos):
-        """Monitor toolhead moves for extruder movement during printing - removed distance tracking"""
-        # This method is kept for potential future use but distance tracking removed
         pass
 
     def _create_mmu_sensor(self, config, pin, name):
@@ -420,111 +460,6 @@ class BunnyAce:
         print_time = self.toolhead.get_last_move_time()
         return bool(self.endstops[name].query_endstop(print_time))
 
-    def _serial_disconnect(self):
-
-        if self._serial is not None and self._serial.isOpen():
-            self._serial.close()
-            self._connected = False
-
-        self.reactor.unregister_timer(self.reader_timer)
-        self.reactor.unregister_timer(self.writer_timer)
-
-    def _connect(self, eventtime):
-
-        try:
-            port = None
-            if self.serial_name and os.path.exists(self.serial_name):
-                port = self.serial_name
-            if port is None:
-                # Re-scan by-id on retry: the adapter may have appeared
-                # after the initial config load.
-                port = _find_ace2_port()
-            if port is None:
-                return eventtime + 1
-            self.gcode.respond_info('Try connecting')
-            self._serial = serial.Serial(
-                port=port,
-                baudrate=self.baud,
-                timeout=0,
-                write_timeout=0)
-
-            if self._serial.isOpen():
-                self._connected = True
-                logging.info('ACE: Connected to ' + port)
-                self.gcode.respond_info(f'ACE: Connected to {port} {eventtime}')
-                self._v2_rx_buf = bytearray()
-                self._v2_callback_map = {}
-                self._v2_seq = 0
-                # Run the ACE 2 handshake synchronously before the
-                # writer/reader timers start, so neither contends with
-                # it on the serial port.
-                self._v2_handshake()
-                self.send_request(
-                    request={'method': 'set_feed_check',
-                             'params': {'check_len': self.feed_check_len,
-                                        'error_len': self.feed_check_error_len}},
-                    callback=None)
-                self.writer_timer = self.reactor.register_timer(self._writer, self.reactor.NOW)
-                self.reader_timer = self.reactor.register_timer(self._reader, self.reactor.NOW)
-                self.send_request(request={"method": "get_info"},
-                                  callback=lambda self, response: self.gcode.respond_info(str(response)))
-                # --- Added: Check ace_current_index and enable feed assist if needed ---
-                ace_current_index = self.variables.get('ace_current_index', -1)
-                if ace_current_index != -1:
-                    self.gcode.respond_info(f'ACE: Re-enabling feed assist on reconnect for index {ace_current_index}')
-                    self._enable_feed_assist(ace_current_index)
-                # ---------------------------------------------------------------
-                self.reactor.unregister_timer(self.connect_timer)
-                return self.reactor.NEVER
-        except serial.serialutil.SerialException:
-            self._serial = None
-        return eventtime + 1
-
-    def _v2_handshake(self):
-        """ACE 2 Pro discover + assign-device-id before polling.
-
-        The ACE 2 Pro happily answers status requests without assignment in
-        single-unit setups, but the official driver always discovers +
-        assigns device id 1 first, so we mirror that to stay on the
-        well-tested path. Failures here are non-fatal.
-        """
-        try:
-            self._serial.reset_input_buffer()
-            self._serial.write(ace2_protocol.build_discover_packet(seq=1))
-            self._serial.flush()
-            buf = bytearray()
-            deadline = time.time() + 1.0
-            uids = None
-            while time.time() < deadline and uids is None:
-                n = self._serial.in_waiting
-                if n:
-                    buf.extend(self._serial.read(n))
-                    packets, buf = ace2_protocol.parse_stream(buf)
-                    for p in packets:
-                        if (p['is_resp']
-                                and p['cmd'] == ace2_protocol.CMD_DISCOVER_DEVICE
-                                and p['payload']):
-                            uids = ace2_protocol.parse_discover_response(
-                                p['payload'])
-                            break
-                else:
-                    time.sleep(0.02)
-            if uids is not None:
-                logging.info(
-                    "ACE: ACE 2 discovered uid 0x%08X-0x%08X-0x%08X",
-                    uids[0], uids[1], uids[2])
-                self._serial.write(ace2_protocol.build_assign_id_packet(
-                    uids[0], uids[1], uids[2], dev_id=1, seq=2))
-                self._serial.flush()
-                time.sleep(0.2)
-            else:
-                logging.info(
-                    "ACE: no ACE 2 discover response; proceeding anyway")
-            self._serial.reset_input_buffer()
-        except Exception as e:
-            logging.warning("ACE: v2 handshake failed (continuing): %s", e)
-
-
     cmd_ACE_START_DRYING_help = 'Starts ACE Pro dryer'
 
     def cmd_ACE_START_DRYING(self, gcmd):
@@ -539,11 +474,11 @@ class BunnyAce:
         def callback(self, response):
             if 'code' in response and response['code'] != 0:
                 raise gcmd.error("ACE Error: " + response['msg'])
-
             self.gcode.respond_info('Started ACE drying')
 
         self.send_request(
-            request={"method": "drying", "params": {"temp": temperature, "fan_speed": 7000, "duration": duration}},
+            request={"method": "drying",
+                     "params": {"temp": temperature, "fan_speed": 7000, "duration": duration}},
             callback=callback)
 
     cmd_ACE_STOP_DRYING_help = 'Stops ACE Pro dryer'
@@ -552,7 +487,6 @@ class BunnyAce:
         def callback(self, response):
             if 'code' in response and response['code'] != 0:
                 raise gcmd.error("ACE Error: " + response['msg'])
-
             self.gcode.respond_info('Stopped ACE drying')
 
         self.send_request(request={"method": "drying_stop"}, callback=callback)
@@ -561,9 +495,8 @@ class BunnyAce:
         def callback(self, response):
             if 'code' in response and response['code'] != 0:
                 raise ValueError("ACE Error: " + response['msg'])
-            else:
-                self._feed_assist_index = index
-                self.gcode.respond_info(str(response))
+            self._feed_assist_index = index
+            self.gcode.respond_info(str(response))
 
         self.send_request(request={"method": "start_feed_assist", "params": {"index": index}}, callback=callback)
         self.dwell(delay=0.7)
@@ -572,17 +505,14 @@ class BunnyAce:
 
     def cmd_ACE_ENABLE_FEED_ASSIST(self, gcmd):
         index = gcmd.get_int('INDEX')
-
         if index < 0 or index >= 4:
             raise gcmd.error('Wrong index')
-
         self._enable_feed_assist(index)
 
     def _disable_feed_assist(self, index):
         def callback(self, response):
             if 'code' in response and response['code'] != 0:
                 raise ValueError("ACE Error: " + response['msg'])
-
             self._feed_assist_index = -1
             self.gcode.respond_info('Disabled ACE feed assist')
 
@@ -596,10 +526,8 @@ class BunnyAce:
             index = gcmd.get_int('INDEX', self._feed_assist_index)
         else:
             index = gcmd.get_int('INDEX')
-
         if index < 0 or index >= 4:
             raise gcmd.error('Wrong index')
-
         self._disable_feed_assist(index)
 
     def _feed(self, index, length, speed):
@@ -608,7 +536,8 @@ class BunnyAce:
                 raise ValueError("ACE Error: " + response['msg'])
 
         self.send_request(
-            request={"method": "feed_filament", "params": {"index": index, "length": length, "speed": speed}},
+            request={"method": "feed_filament",
+                     "params": {"index": index, "length": length, "speed": speed}},
             callback=callback)
         self.dwell(delay=(length / speed) + 0.1)
 
@@ -634,7 +563,8 @@ class BunnyAce:
                 raise ValueError("ACE Error: " + response['msg'])
 
         self.send_request(
-            request={"method": "unwind_filament", "params": {"index": index, "length": length, "speed": speed}},
+            request={"method": "unwind_filament",
+                     "params": {"index": index, "length": length, "speed": speed}},
             callback=callback)
         self.dwell(delay=(length / speed) + 0.1)
 
@@ -655,8 +585,7 @@ class BunnyAce:
         self._retract(index, length, speed)
 
     def _park_to_toolhead(self, tool):
-
-        sensor_extruder = self.printer.lookup_object("filament_switch_sensor %s" % "extruder_sensor", None)
+        sensor_extruder = self.printer.lookup_object("filament_switch_sensor extruder_sensor", None)
 
         self.wait_ace_ready()
 
@@ -688,7 +617,7 @@ class BunnyAce:
 
     def cmd_ACE_CHANGE_TOOL(self, gcmd):
         tool = gcmd.get_int('TOOL')
-        sensor_extruder = self.printer.lookup_object("filament_switch_sensor %s" % "extruder_sensor", None)
+        sensor_extruder = self.printer.lookup_object("filament_switch_sensor extruder_sensor", None)
 
         if tool < -1 or tool >= 4:
             raise gcmd.error('Wrong tool')
@@ -704,7 +633,7 @@ class BunnyAce:
             if status != 'ready':
                 self.gcode.run_script_from_command('_ACE_ON_EMPTY_ERROR INDEX=' + str(tool))
                 return
-        
+
         # Temporarily disable endless spool during manual toolchange
         endless_spool_was_enabled = self.endless_spool_enabled
         if endless_spool_was_enabled:
@@ -748,25 +677,25 @@ class BunnyAce:
         # Force save to disk
         self.gcode.run_script_from_command('SAVE_VARIABLE VARIABLE=ace_current_index VALUE=' + str(tool))
         self.gcode.run_script_from_command(
-            f"""SAVE_VARIABLE VARIABLE=ace_filament_pos VALUE='"{self.variables['ace_filament_pos']}"'""")
+            'SAVE_VARIABLE VARIABLE=ace_filament_pos VALUE="%s"'
+            % self.variables['ace_filament_pos'])
         self._park_in_progress = False
-        
+
         # Re-enable endless spool if it was enabled before
         if endless_spool_was_enabled:
             self.endless_spool_enabled = True
-            
-        gcmd.respond_info(f"Tool {tool} load")
+
+        gcmd.respond_info("Tool %d load" % tool)
 
     def _find_next_available_slot(self, current_slot):
         """Find the next available slot with filament for endless spool"""
         for i in range(4):
             next_slot = (current_slot + 1 + i) % 4
             if next_slot != current_slot:
-                # Check both inventory and ACE status
-                if (self.inventory[next_slot]["status"] == "ready" and 
-                    self._info['slots'][next_slot]['status'] == 'ready'):
+                if (self.inventory[next_slot]["status"] == "ready" and
+                        self._info['slots'][next_slot]['status'] == 'ready'):
                     return next_slot
-        return -1  # No available slots
+        return -1
 
     def _endless_spool_runout_handler(self):
         """Handle runout detection for endless spool"""
@@ -780,23 +709,18 @@ class BunnyAce:
         try:
             sensor_extruder = self.printer.lookup_object("filament_switch_sensor extruder_sensor", None)
             if sensor_extruder:
-                # Check both runout helper and direct endstop state
                 runout_helper_present = bool(sensor_extruder.runout_helper.filament_present)
                 endstop_triggered = self._check_endstop_state('extruder_sensor')
-                
-                # Log sensor states for debugging (remove after testing)
-                # logging.info(f"ACE Debug: runout_helper={runout_helper_present}, endstop={endstop_triggered}")
-                
-                # Runout detected if filament is not present
+
                 if not runout_helper_present or not endstop_triggered:
-                    if not self.endless_spool_runout_detected:  # Only trigger once
+                    if not self.endless_spool_runout_detected:
                         self.endless_spool_runout_detected = True
                         self.gcode.respond_info("ACE: Endless spool runout detected, switching immediately")
-                        logging.info(f"ACE: Runout detected - runout_helper={runout_helper_present}, endstop={endstop_triggered}")
-                        # Execute endless spool change immediately
+                        logging.info("ACE: Runout detected - runout_helper=%s, endstop=%s",
+                                     runout_helper_present, endstop_triggered)
                         self._execute_endless_spool_change()
         except Exception as e:
-            logging.info(f'ACE: Runout detection error: {str(e)}')
+            logging.info('ACE: Runout detection error: %s', str(e))
 
     def _execute_endless_spool_change(self):
         """Execute the endless spool toolchange - simplified for extruder sensor only"""
@@ -805,7 +729,7 @@ class BunnyAce:
 
         current_tool = self.variables.get('ace_current_index', -1)
         next_tool = self._find_next_available_slot(current_tool)
-        
+
         if next_tool == -1:
             self.gcode.respond_info("ACE: No available slots for endless spool, pausing print")
             self.gcode.run_script_from_command('PAUSE')
@@ -814,19 +738,18 @@ class BunnyAce:
 
         self.endless_spool_in_progress = True
         self.endless_spool_runout_detected = False
-        
-        self.gcode.respond_info(f"ACE: Endless spool changing from slot {current_tool} to slot {next_tool}")
-        
+
+        self.gcode.respond_info("ACE: Endless spool changing from slot %d to slot %d"
+                                % (current_tool, next_tool))
+
         # Mark current slot as empty in inventory
         if current_tool >= 0:
             self.inventory[current_tool] = {"status": "empty", "color": [0, 0, 0], "material": "", "temp": 0}
-            # Save updated inventory to persistent variables
             self.variables['ace_inventory'] = self.inventory
-            self.gcode.run_script_from_command(f'SAVE_VARIABLE VARIABLE=ace_inventory VALUE=\'{json.dumps(self.inventory)}\'')
-        
+            self.gcode.run_script_from_command(
+                "SAVE_VARIABLE VARIABLE=ace_inventory VALUE='%s'" % json.dumps(self.inventory))
+
         try:
-            # Direct endless spool change - no toolchange macros needed for runout response
-            
             # Step 1: Disable feed assist on empty slot
             if current_tool != -1:
                 self._disable_feed_assist(current_tool)
@@ -834,12 +757,10 @@ class BunnyAce:
 
             # Step 2: Feed filament from next slot until it reaches extruder sensor
             sensor_extruder = self.printer.lookup_object("filament_switch_sensor extruder_sensor", None)
-            
-            # Feed filament from new slot until extruder sensor triggers
+
             self._feed(next_tool, self.toolchange_load_length, self.retract_speed)
             self.wait_ace_ready()
 
-            # Wait for filament to reach extruder sensor
             while not bool(sensor_extruder.runout_helper.filament_present):
                 self.dwell(delay=0.1)
 
@@ -852,27 +773,22 @@ class BunnyAce:
             # Step 4: Update current index and save state
             self.variables['ace_current_index'] = next_tool
             self.gcode.run_script_from_command('SAVE_VARIABLE VARIABLE=ace_current_index VALUE=' + str(next_tool))
-            
+
             self.endless_spool_in_progress = False
-            
-            self.gcode.respond_info(f"ACE: Endless spool completed, now using slot {next_tool}")
-            
+
+            self.gcode.respond_info("ACE: Endless spool completed, now using slot %d" % next_tool)
+
         except Exception as e:
-            self.gcode.respond_info(f"ACE: Endless spool change failed: {str(e)}")
+            self.gcode.respond_info("ACE: Endless spool change failed: %s" % str(e))
             self.gcode.run_script_from_command('PAUSE')
             self.endless_spool_in_progress = False
 
     cmd_ACE_ENABLE_ENDLESS_SPOOL_help = 'Enable endless spool feature'
 
-    cmd_ACE_ENABLE_ENDLESS_SPOOL_help = 'Enable endless spool feature'
-
     def cmd_ACE_ENABLE_ENDLESS_SPOOL(self, gcmd):
         self.endless_spool_enabled = True
-        
-        # Save to persistent variables
         self.variables['ace_endless_spool_enabled'] = True
         self.gcode.run_script_from_command('SAVE_VARIABLE VARIABLE=ace_endless_spool_enabled VALUE=True')
-        
         gcmd.respond_info("ACE: Endless spool enabled (immediate switching on runout, saved to persistent variables)")
 
     cmd_ACE_DISABLE_ENDLESS_SPOOL_help = 'Disable endless spool feature'
@@ -881,11 +797,8 @@ class BunnyAce:
         self.endless_spool_enabled = False
         self.endless_spool_runout_detected = False
         self.endless_spool_in_progress = False
-        
-        # Save to persistent variables
         self.variables['ace_endless_spool_enabled'] = False
         self.gcode.run_script_from_command('SAVE_VARIABLE VARIABLE=ace_endless_spool_enabled VALUE=False')
-        
         gcmd.respond_info("ACE: Endless spool disabled (saved to persistent variables)")
 
     cmd_ACE_ENDLESS_SPOOL_STATUS_help = 'Show endless spool status'
@@ -893,15 +806,15 @@ class BunnyAce:
     def cmd_ACE_ENDLESS_SPOOL_STATUS(self, gcmd):
         status = self.get_status()['endless_spool']
         saved_enabled = self.variables.get('ace_endless_spool_enabled', False)
-        
-        gcmd.respond_info(f"ACE: Endless spool status:")
-        gcmd.respond_info(f"  - Currently enabled: {status['enabled']}")
-        gcmd.respond_info(f"  - Saved enabled: {saved_enabled}")
-        gcmd.respond_info(f"  - Mode: Immediate switching on runout detection")
-        
+
+        gcmd.respond_info("ACE: Endless spool status:")
+        gcmd.respond_info("  - Currently enabled: %s" % status['enabled'])
+        gcmd.respond_info("  - Saved enabled: %s" % saved_enabled)
+        gcmd.respond_info("  - Mode: Immediate switching on runout detection")
+
         if status['enabled']:
-            gcmd.respond_info(f"  - Runout detected: {status['runout_detected']}")
-            gcmd.respond_info(f"  - In progress: {status['in_progress']}")
+            gcmd.respond_info("  - Runout detected: %s" % status['runout_detected'])
+            gcmd.respond_info("  - In progress: %s" % status['in_progress'])
 
     def cmd_ACE_DEBUG(self, gcmd):
         method = gcmd.get('METHOD')
@@ -911,10 +824,9 @@ class BunnyAce:
             def callback(self, response):
                 self.gcode.respond_info(str(response))
 
-            self.send_request(request = {"method": method, "params": json.loads(params)}, callback = callback)
+            self.send_request(request={"method": method, "params": json.loads(params)}, callback=callback)
         except Exception as e:
             self.gcode.respond_info('Error: ' + str(e))
-
 
     def get_status(self, eventtime=None):
         status = self._info.copy()
@@ -931,10 +843,10 @@ class BunnyAce:
             raise gcmd.error('Invalid slot index')
         if gcmd.get_int('EMPTY', 0):
             self.inventory[idx] = {"status": "empty", "color": [0, 0, 0], "material": "", "temp": 0}
-            # Save to persistent variables
             self.variables['ace_inventory'] = self.inventory
-            self.gcode.run_script_from_command(f'SAVE_VARIABLE VARIABLE=ace_inventory VALUE=\'{json.dumps(self.inventory)}\'')
-            gcmd.respond_info(f"Slot {idx} set to empty")
+            self.gcode.run_script_from_command(
+                "SAVE_VARIABLE VARIABLE=ace_inventory VALUE='%s'" % json.dumps(self.inventory))
+            gcmd.respond_info("Slot %d set to empty" % idx)
             return
         color_str = gcmd.get('COLOR', None)
         material = gcmd.get('MATERIAL', "")
@@ -950,20 +862,21 @@ class BunnyAce:
             "material": material,
             "temp": temp
         }
-        # Save to persistent variables
         self.variables['ace_inventory'] = self.inventory
-        self.gcode.run_script_from_command(f'SAVE_VARIABLE VARIABLE=ace_inventory VALUE=\'{json.dumps(self.inventory)}\'')
-        gcmd.respond_info(f"Slot {idx} set: color={color}, material={material}, temp={temp}")
+        self.gcode.run_script_from_command(
+            "SAVE_VARIABLE VARIABLE=ace_inventory VALUE='%s'" % json.dumps(self.inventory))
+        gcmd.respond_info("Slot %d set: color=%s, material=%s, temp=%d"
+                          % (idx, color, material, temp))
 
     def cmd_ACE_QUERY_SLOTS(self, gcmd):
-        import json
         gcmd.respond_info(json.dumps(self.inventory))
 
     cmd_ACE_SAVE_INVENTORY_help = 'Manually save current inventory to persistent storage'
 
     def cmd_ACE_SAVE_INVENTORY(self, gcmd):
         self.variables['ace_inventory'] = self.inventory
-        self.gcode.run_script_from_command(f'SAVE_VARIABLE VARIABLE=ace_inventory VALUE=\'{json.dumps(self.inventory)}\'')
+        self.gcode.run_script_from_command(
+            "SAVE_VARIABLE VARIABLE=ace_inventory VALUE='%s'" % json.dumps(self.inventory))
         gcmd.respond_info("ACE: Inventory saved to persistent storage")
 
     cmd_ACE_TEST_RUNOUT_SENSOR_help = 'Test and display runout sensor states'
@@ -974,21 +887,20 @@ class BunnyAce:
             if sensor_extruder:
                 runout_helper_present = bool(sensor_extruder.runout_helper.filament_present)
                 endstop_triggered = self._check_endstop_state('extruder_sensor')
-                
-                gcmd.respond_info(f"ACE: Extruder sensor states:")
-                gcmd.respond_info(f"  - Runout helper filament present: {runout_helper_present}")
-                gcmd.respond_info(f"  - Endstop triggered: {endstop_triggered}")
-                gcmd.respond_info(f"  - Endless spool enabled: {self.endless_spool_enabled}")
-                gcmd.respond_info(f"  - Current tool: {self.variables.get('ace_current_index', -1)}")
-                gcmd.respond_info(f"  - Runout detected: {self.endless_spool_runout_detected}")
-                
-                # Test runout detection logic
+
+                gcmd.respond_info("ACE: Extruder sensor states:")
+                gcmd.respond_info("  - Runout helper filament present: %s" % runout_helper_present)
+                gcmd.respond_info("  - Endstop triggered: %s" % endstop_triggered)
+                gcmd.respond_info("  - Endless spool enabled: %s" % self.endless_spool_enabled)
+                gcmd.respond_info("  - Current tool: %s" % self.variables.get('ace_current_index', -1))
+                gcmd.respond_info("  - Runout detected: %s" % self.endless_spool_runout_detected)
+
                 would_trigger = not runout_helper_present or not endstop_triggered
-                gcmd.respond_info(f"  - Would trigger runout: {would_trigger}")
+                gcmd.respond_info("  - Would trigger runout: %s" % would_trigger)
             else:
                 gcmd.respond_info("ACE: Extruder sensor not found")
         except Exception as e:
-            gcmd.respond_info(f"ACE: Error testing sensor: {str(e)}")
+            gcmd.respond_info("ACE: Error testing sensor: %s" % str(e))
 
     cmd_ACE_GET_CURRENT_INDEX_help = 'Get the currently loaded slot index'
 
@@ -1006,8 +918,7 @@ class BunnyAce:
 
         def callback(self, response):
             if not response or 'result' not in response:
-                self.gcode.respond_info(
-                    "ACE_GET_TEMP: no response from device")
+                self.gcode.respond_info("ACE_GET_TEMP: no response from device")
                 return
             r = response['result']
             self.gcode.respond_info(
@@ -1025,11 +936,7 @@ class BunnyAce:
         """Event handler for toolhead move, used for monitoring extruder movement"""
         if not self.endless_spool_enabled or self._park_in_progress or self.endless_spool_in_progress:
             return
-
-        # Check for runout during any move
         self._endless_spool_runout_handler()
-        
-        # If runout is detected, track extruder distance
         if hasattr(event, 'newpos') and hasattr(event, 'oldpos'):
             newpos = event.newpos
             oldpos = event.oldpos
@@ -1038,55 +945,53 @@ class BunnyAce:
                 if e_move > 0 and self.endless_spool_runout_detected:
                     self._endless_spool_check_distance(e_move)
 
-    cmd_ACE_CHANGE_SPOOL_help = 'Change spool for a specific index - INDEX= (retracts filament from tube, unloads if loaded first)'
+    def _endless_spool_check_distance(self, e_move):
+        """Distance tracking during runout is not used in this driver
+        (kept for parity with the reference surface)."""
+        pass
+
+    cmd_ACE_CHANGE_SPOOL_help = ('Change spool for a specific index - INDEX= '
+                                 '(retracts filament from tube, unloads if loaded first)')
 
     def cmd_ACE_CHANGE_SPOOL(self, gcmd):
         index = gcmd.get_int('INDEX', None)
-        
+
         if index is None:
             raise gcmd.error('INDEX parameter is required')
-        
+
         if index < 0 or index >= 4:
             raise gcmd.error('Wrong index - must be 0-3')
-        
-        gcmd.respond_info(f"ACE: Changing spool for index {index}")
-        
-        # Check if this slot is currently loaded (active tool)
+
+        gcmd.respond_info("ACE: Changing spool for index %d" % index)
+
         current_tool = self.variables.get('ace_current_index', -1)
-        
+
         if current_tool == index:
-            # If this is the currently loaded tool, unload it first (T-1)
-            gcmd.respond_info(f"ACE: Index {index} is currently loaded, unloading first...")
-            # Create a proper gcode command to unload the tool
-            unload_cmd = "ACE_CHANGE_TOOL TOOL=-1"
-            self.gcode.run_script_from_command(unload_cmd)
+            gcmd.respond_info("ACE: Index %d is currently loaded, unloading first..." % index)
+            self.gcode.run_script_from_command("ACE_CHANGE_TOOL TOOL=-1")
             gcmd.respond_info("ACE: Tool unloaded")
-        
-        # Check if slot is not empty (has filament loaded in the system)
+
         slot_status = None
         if hasattr(self, '_info') and self._info and 'slots' in self._info:
             slot_status = self._info['slots'][index]['status']
-        
+
         inventory_status = self.inventory[index]['status']
-        
-        # If slot is not empty or has filament in the system, retract it
+
         if (slot_status and slot_status != 'empty') or (inventory_status and inventory_status != 'empty'):
-            gcmd.respond_info(f"ACE: Retracting filament from bowden tube for index {index}")
-            gcmd.respond_info(f"ACE: Retracting {self.bowden_tube_length}mm at {self.retract_speed}mm/min")
-            
+            gcmd.respond_info("ACE: Retracting filament from bowden tube for index %d" % index)
+            gcmd.respond_info("ACE: Retracting %dmm at %dmm/min" % (self.bowden_tube_length, self.retract_speed))
+
             try:
                 self._retract(index, self.bowden_tube_length, self.retract_speed)
-                gcmd.respond_info(f"ACE: Filament retracted from index {index}")
+                gcmd.respond_info("ACE: Filament retracted from index %d" % index)
             except Exception as e:
-                gcmd.respond_info(f"ACE: Error during retraction: {str(e)}")
-                raise gcmd.error(f"Failed to retract filament: {str(e)}")
+                gcmd.respond_info("ACE: Error during retraction: %s" % str(e))
+                raise gcmd.error("Failed to retract filament: %s" % str(e))
         else:
-            gcmd.respond_info(f"ACE: Index {index} is already empty, no retraction needed")
-        
-        gcmd.respond_info(f"ACE: Spool change completed for index {index}")
+            gcmd.respond_info("ACE: Index %d is already empty, no retraction needed" % index)
+
+        gcmd.respond_info("ACE: Spool change completed for index %d" % index)
 
 
 def load_config(config):
     return BunnyAce(config)
-
-

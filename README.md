@@ -1,5 +1,8 @@
 # acepro2-mmu
 
+[![GitHub](https://img.shields.io/badge/github-JLFN_acepro2_mmu-blue)](https://github.com/JLFN/acepro2-mmu)
+[![License](https://img.shields.io/badge/license-GPL--3.0-green)](LICENSE)
+
 Rust-core Klipper driver for the Anycubic ACE 2 Pro multi-material unit
 on generic Klipper printers (Voron, VzBot, and others). The ACE 2 Pro is
 an add-on filament storage / feed-assist / dryer unit; this project
