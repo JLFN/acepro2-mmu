@@ -1,0 +1,10 @@
+# Regenerable knowledge-graph build output (graphify-rs)
+graphify-out/
+graphify-rs-out/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Machine-local printer state (the driver writes its own copy under ~/printer_data)
+saved_variables.cfg
