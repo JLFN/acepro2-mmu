@@ -2,6 +2,10 @@
 graphify-out/
 graphify-rs-out/
 
+# Rust build output (canonical builder produces bin/, cargo produces target/)
+target/
+bin/
+
 # Python bytecode
 __pycache__/
 *.pyc
