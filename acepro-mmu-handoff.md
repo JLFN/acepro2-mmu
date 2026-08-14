@@ -1,10 +1,10 @@
 ---
 project: acepro-mmu
 plan_start_commit: d3421f2
-last_updated_commit: ea7cccc
+last_updated_commit: fd0f53a
 branch: main
 remote: none
-handoff_written_at_context_usage: ~19 (estimate from chat_history bytes; signals.json not yet written)
+handoff_written_at_context_usage: ~30 (estimate from chat_history bytes; signals.json not yet written)
 handoff_written_at: 2026-08-14T23:05:00Z
 session_id: 01a001fb-5892-74d1-b416-ac736a554d2c
 ---
@@ -54,6 +54,11 @@ Standing rules in effect:
   device_version, baud option, v1 CRC/reader/writer, find_com_port and the
   ACE Pro connector images removed; PROTOCOL.md replaced with the ACE 2 Pro
   protocol reference; README/WIRING/ace.cfg rewritten for ACE 2 only.
+- Unit 4 (companion repo /data/ace2-mcp-rs, 958f116): ace2-mcp
+  troubleshooting MCP server shipped — Rust rmcp 3.1, 15 tools (connect,
+  status, temp, RFID, feed/retract/stop/assist, dryer, feed-check, raw),
+  built/installed/registered/skilled. Its own handoff lives at
+  /data/ace2-mcp-rs/ace2-mcp-rs-handoff.md.
 - Verification: 92 tests pass (75 protocol + 17 transport); python3 -m
   py_compile clean; graphify graph rebuilt (200 nodes, 359 edges).
 - Decision (user): project targets the ACE 2 Pro exclusively. /data/vivid_mms
@@ -62,47 +67,29 @@ Standing rules in effect:
   main, no remote). pyserial NOT installed on this machine (printer env).
 - Branch/commit state: see frontmatter and section 6.
 
-3. Next unit plan — Unit 4: ace2-mcp troubleshooting server (2026-08-14)
+3. Next unit plan — Unit 5: KlipperScreen + on-printer validation (2026-08-14)
 
-Status: in progress (crate scaffolded at /data/ace2-mcp-rs, Cargo.toml written;
-protocol Rust port, serial manager, tools, build, registration, skill pending).
+Status: not yet started.
 
-The user wants an MCP server that talks to the ACE 2 Pro directly over the
-serial adapter so it can be bench-tested and troubleshot from a chat session.
-Companion project (separate repo): /data/ace2-mcp-rs.
-
-- Phase A — Rust protocol port: src/ace2.rs, 1:1 port of
-  ACEPROSV08/extras/ace2_protocol.py (CRC-16/KERMIT, protobuf varint/uint32/
-  bool/string, build_packet, parse_stream, command constants, slot-state
-  mapping, GET_STATUS/GET_INFO/GET_TEMP/GET_FILAMENT_INFO decoders,
-  DISCOVER/ASSIGN builders). Unit tests mirror the Python suite (CRC 0x6F91,
-  framing round-trip, fragmentation, bad CRC, protobuf round-trip, status
-  shape). Acceptance: cargo test green.
-- Phase B — serial manager: src/serial.rs (open by path at 230400 via
-  serialport default-features=false, DISCOVER/ASSIGN handshake, seq-tracked
-  request/response round-trip with timeout, persistent connection behind a
-  Mutex).
-- Phase C — tools: src/tools.rs + src/server.rs (rmcp 3.1, #[tool_router],
-  stdio). Tools: connect, disconnect, list_ports, get_info, get_status,
-  get_temp, get_filament_info, feed, retract, stop, feed_assist, drying,
-  drying_stop, set_feed_check, raw (hex frame). Names group under
-  ace2-mcp__* in the client.
-- Phase D — build/register: bash /data/build/linux/build.sh -p
-  /data/ace2-mcp-rs; binary to bin/ace2-mcp and ~/.local/bin/ace2-mcp;
-  register [mcp_servers.ace2-mcp] in ~/.opengrok/config.toml; open-grok mcp
-  doctor ace2-mcp healthy. OSV scan (rule 10) before delivery.
-- Phase E — ship skill (skills/ace2-mcp/SKILL.md copied to
-  ~/.opengrok/skills/), repo-docs master template applied to the repo
-  (README, LICENSE, .gitignore), graphify at commit time, conventional
-  commits.
-- Remaining acepro-mmu items (after Unit 4): KlipperScreen v2 status panel
-  (KS/acepro.py, Unit 2 Phase B), on-printer validation checklist (Unit 2
-  Phase C), per-slot feed/load/retract lengths once the user's tube geometry
-  is known.
-- Notes: the Python ace2_protocol.py (this repo) is the behavioral authority
-  for the Rust port (rule 14: port 1:1); the 92-test Python suite defines the
-  expected behavior. Do not invent protobuf field numbers — gist + hakimio
-  code are the authority.
+- Phase A — KlipperScreen v2 status panel: extend ACEPROSV08/KS/acepro.py
+  to render v2-only data (box/PTC/env temps + humidity via ACE_GET_TEMP).
+  Read KS/acepro.py first; mirror its existing panel structure. Acceptance:
+  panel renders against a stubbed ACE_GET_TEMP response; no crash on the
+  existing status keys.
+- Phase B — on-printer validation checklist (user action):
+  1. Wire CH340/CH343 adapter per WIRING.md (GND + 2 data contacts; 5V never).
+  2. Verify /dev/serial/by-id/usb-1a86_* appears; klippy.log shows
+     "ACE: ACE 2 Pro on <path>" and the handshake uid line.
+  3. ACE_GET_STATUS connected/ready; ACE_GET_TEMP returns temps.
+  4. Feed-check tuning if assist errors appear (lower feed_check_len).
+  5. Toolchange test: ACE_CHANGE_TOOL TOOL=0..3 and T0-T3 macros.
+- Phase C — optional: per-slot feed/load/retract lengths once the user's
+  tube geometry is known (currently single toolchange_load_length).
+- Verify, package, handoff: run both test suites (expect 92 pass),
+  python3 -m py_compile, rebuild graphify, conventional commit with
+  "Unit: 5 complete" trailer.
+- Notes: the ace2-mcp server can pre-validate a unit on the bench before
+  the printer install (see its handoff Unit 2 Phase A).
 
 4. Project facts a fresh session cannot re-derive
 
@@ -132,13 +119,13 @@ Companion project (separate repo): /data/ace2-mcp-rs.
   the driver is ACE 2 Pro only — no ACE 1 code is reintroduced; the Python
   protocol module is the behavioral authority for the Rust MCP port.
 - OPEN items (next actions, not questions):
-  - Finish Unit 4: the ace2-mcp Rust server at /data/ace2-mcp-rs (protocol
-    port, serial manager, tools, build, register, skill) per section 3.
-  - KlipperScreen v2 status panel in KS/acepro.py (Unit 2 Phase B).
+  - Execute Unit 5 Phase A: KlipperScreen v2 status panel in KS/acepro.py.
   - On-printer validation of the ACE 2 Pro handshake and toolchange pending
-    the user's hardware (Unit 2 Phase C checklist).
+    the user's hardware (Unit 5 Phase B checklist).
   - Per-slot feed/load/retract lengths only after the user's tube geometry
     is known.
+  - Companion: ace2-mcp server on-hardware validation (its handoff Unit 2
+    Phase A) when the user wires the unit to this machine.
 
 6. Progress and staleness check (run this first, every session)
 
