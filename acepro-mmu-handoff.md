@@ -1,7 +1,7 @@
 ---
 project: acepro-mmu
 plan_start_commit: d3421f2
-last_updated_commit: f623465
+last_updated_commit: ea7cccc
 branch: main
 remote: none
 handoff_written_at_context_usage: ~19 (estimate from chat_history bytes; signals.json not yet written)
@@ -46,68 +46,63 @@ Standing rules in effect:
 
 2. Current state (2026-08-14 — COMPLETE, verified)
 
-- Newest unit outcome (Unit 1): ACE 2 Pro protobuf transport added to the
-  ACEPROSV08 Klipper driver. New file ACEPROSV08/extras/ace2_protocol.py
-  (ported from hakimio/U1-Ace ace2, attributed); extras/ace.py refactored
-  with device_version auto|ace1|ace2 USB auto-detection, v2 writer/reader/
-  DISCOVER-ASSIGN handshake, set_feed_check on connect, ACE_GET_TEMP
-  command. ace.cfg and README updated. Committed f623465 on branch main.
-- Verification: 100 tests pass (tests/test_ace2_protocol.py: 75;
-  tests/test_ace_driver_v2_transport.py: 25, including an ACE 1 JSON
-  regression). Run with python3 from ACEPROSV08/; no pyserial/Klipper
-  needed. Graphify graph rebuilt (200 nodes, 359 edges).
-- Environment facts: workspace root /data/acepro-mmu became a git repo
-  this session (git init main; ACEPROSV08/.git removed; upstream baseline
-  was szkrisz/ACEPROSV08 at 0311eb3). No remote configured. pyserial is
-  NOT installed on this machine (lives in the printer's klippy-env).
-- Decision recorded: /data/vivid_mms (BIGTREETECH MMS) is NOT the path for
-  the ACE 2 Pro — MMS drives only ViViD pin-level hardware and has no
-  serial-device abstraction. Verified by reading its klippy source.
+- Unit 1 (f623465): ACE 2 Pro protobuf transport added (extras/ace2_protocol.py,
+  ported from hakimio/U1-Ace ace2; v2 writer/reader/handshake in ace.py).
+- Unit 2 Phase A (ae577f0, 461b930): wiring reference + pinout/port/cable
+  images committed (ACEPROSV08/WIRING.md, img/).
+- Unit 3 (ea7cccc): driver is now ACE 2 Pro ONLY. ACE 1 JSON transport,
+  device_version, baud option, v1 CRC/reader/writer, find_com_port and the
+  ACE Pro connector images removed; PROTOCOL.md replaced with the ACE 2 Pro
+  protocol reference; README/WIRING/ace.cfg rewritten for ACE 2 only.
+- Verification: 92 tests pass (75 protocol + 17 transport); python3 -m
+  py_compile clean; graphify graph rebuilt (200 nodes, 359 edges).
+- Decision (user): project targets the ACE 2 Pro exclusively. /data/vivid_mms
+  (BIGTREETECH MMS) is NOT usable with the ACE 2 Pro (ViViD pin-level only).
+- Environment facts: workspace root /data/acepro-mmu is a git repo (branch
+  main, no remote). pyserial NOT installed on this machine (printer env).
 - Branch/commit state: see frontmatter and section 6.
 
-3. Next unit plan — Unit 2: wiring doc + KlipperScreen v2 status (2026-08-14)
+3. Next unit plan — Unit 4: ace2-mcp troubleshooting server (2026-08-14)
 
-Status: not yet started.
+Status: in progress (crate scaffolded at /data/ace2-mcp-rs, Cargo.toml written;
+protocol Rust port, serial manager, tools, build, registration, skill pending).
 
-- Goal: close the two gaps that do not need printer hardware, so the
-  driver is shippable and the user has a wiring reference for the
-  physical install.
-- Phase A — wiring documentation:
-  - Fetch Tareku99's cable wiring from the SnapmakerU1-Extended-Firmware
-    PR #531 docs (docs/anycubic_ace.md at commit a60e0fc) and the YouTube
-    pinout reference from the PR thread, plus hakimio/U1-Ace ace2 README
-    pinout images. Cross-check the ACE 2 Pro RS485 A/B wiring against the
-    CH340/CH343 adapter. Acceptance: ACEPROSV08/WIRING.md added with the
-    verified pinout, citing the sources, marking any uncertain pin as
-    unverified.
-  - Note: the ACE Pro connects over plain USB; the ACE 2 Pro requires the
-    USB-to-RS485 adapter (confirmed in PR #531 discussion).
-- Phase B — KlipperScreen panel for ACE 2 Pro status:
-  - ACEPROSV08/KS/acepro.py currently renders ACE 1 fields. Extend it to
-    show v2-only data (box/PTC/env temps + humidity via the new
-    ACE_GET_TEMP command) when the connected device is an ACE 2 Pro.
-    Read KS/acepro.py first; mirror its existing panel structure.
-  - Acceptance: panel renders without errors against a stubbed
-    ACE_GET_TEMP response; no regression to the ACE 1 panel path.
-- Phase C — on-printer validation checklist (executable by the user, not
-  by an agent):
-  1. Wire CH340/CH343 adapter to ACE 2 Pro RS485 port (WIRING.md).
-  2. Verify /dev/serial/by-id/usb-1a86_USB_Single_Serial_* appears; the
-     klippy.log should show "ACE: detected ACE 2 Pro on <path>" and the
-     DISCOVER/ASSIGN handshake (uid log line).
-  3. ACE_GET_STATUS shows connected/ready; ACE_GET_TEMP returns temps.
-  4. Feed-check tuning if assist errors appear: lower feed_check_len
-     (default 100) per the hakimio analysis; documented in ace.cfg.
-  5. Toolchange test: ACE_CHANGE_TOOL TOOL=0..3 and T0-T3 macros.
-- Verify, package, handoff: run both test suites (expect 100 pass),
-  python3 -m py_compile on changed files, rebuild graphify
-  (graphify-rs build --path . --output graphify-out --no-llm), commit
-  with a conventional message whose last body line is "Unit: 2 complete".
-- Notes/decisions: keep the port 1:1 to the reference implementation
-  (rule 15); do not invent protobuf field numbers — the gist and
-  hakimio's code are the authority. The upstream ACEPROSV08 repo is
-  public; do NOT add handoff/memory pointers to any AGENTS.md inside
-  ACEPROSV08 (fork rule) — pointers live in the project memory entry only.
+The user wants an MCP server that talks to the ACE 2 Pro directly over the
+serial adapter so it can be bench-tested and troubleshot from a chat session.
+Companion project (separate repo): /data/ace2-mcp-rs.
+
+- Phase A — Rust protocol port: src/ace2.rs, 1:1 port of
+  ACEPROSV08/extras/ace2_protocol.py (CRC-16/KERMIT, protobuf varint/uint32/
+  bool/string, build_packet, parse_stream, command constants, slot-state
+  mapping, GET_STATUS/GET_INFO/GET_TEMP/GET_FILAMENT_INFO decoders,
+  DISCOVER/ASSIGN builders). Unit tests mirror the Python suite (CRC 0x6F91,
+  framing round-trip, fragmentation, bad CRC, protobuf round-trip, status
+  shape). Acceptance: cargo test green.
+- Phase B — serial manager: src/serial.rs (open by path at 230400 via
+  serialport default-features=false, DISCOVER/ASSIGN handshake, seq-tracked
+  request/response round-trip with timeout, persistent connection behind a
+  Mutex).
+- Phase C — tools: src/tools.rs + src/server.rs (rmcp 3.1, #[tool_router],
+  stdio). Tools: connect, disconnect, list_ports, get_info, get_status,
+  get_temp, get_filament_info, feed, retract, stop, feed_assist, drying,
+  drying_stop, set_feed_check, raw (hex frame). Names group under
+  ace2-mcp__* in the client.
+- Phase D — build/register: bash /data/build/linux/build.sh -p
+  /data/ace2-mcp-rs; binary to bin/ace2-mcp and ~/.local/bin/ace2-mcp;
+  register [mcp_servers.ace2-mcp] in ~/.opengrok/config.toml; open-grok mcp
+  doctor ace2-mcp healthy. OSV scan (rule 10) before delivery.
+- Phase E — ship skill (skills/ace2-mcp/SKILL.md copied to
+  ~/.opengrok/skills/), repo-docs master template applied to the repo
+  (README, LICENSE, .gitignore), graphify at commit time, conventional
+  commits.
+- Remaining acepro-mmu items (after Unit 4): KlipperScreen v2 status panel
+  (KS/acepro.py, Unit 2 Phase B), on-printer validation checklist (Unit 2
+  Phase C), per-slot feed/load/retract lengths once the user's tube geometry
+  is known.
+- Notes: the Python ace2_protocol.py (this repo) is the behavioral authority
+  for the Rust port (rule 14: port 1:1); the 92-test Python suite defines the
+  expected behavior. Do not invent protobuf field numbers — gist + hakimio
+  code are the authority.
 
 4. Project facts a fresh session cannot re-derive
 
@@ -133,15 +128,17 @@ Status: not yet started.
   plain text / conventional commits (rules 1-3); no markdown in chat
   output; Python is fine in this repo (Klipper is Python; rule 14 applies
   to Rust projects only).
-- Project-specific: keep ace2_protocol.py pure data (no serial/threading);
-  keep the ACE 1 JSON path byte-compatible (regression test exists).
+- Project-specific: ace2_protocol.py stays pure data (no serial/threading);
+  the driver is ACE 2 Pro only — no ACE 1 code is reintroduced; the Python
+  protocol module is the behavioral authority for the Rust MCP port.
 - OPEN items (next actions, not questions):
-  - Execute Unit 2 (wiring doc + KlipperScreen) per section 3.
-  - On-printer validation of the ACE 2 Pro handshake and toolchange is
-    pending the user's hardware (checklist in Unit 2 Phase C).
-  - Decide whether to add per-slot feed/load/retract lengths (the hakimio
-    driver has feed_length_slot1-4 etc.; current driver uses single
-    toolchange_load_length) — only after the user's tube geometry is known.
+  - Finish Unit 4: the ace2-mcp Rust server at /data/ace2-mcp-rs (protocol
+    port, serial manager, tools, build, register, skill) per section 3.
+  - KlipperScreen v2 status panel in KS/acepro.py (Unit 2 Phase B).
+  - On-printer validation of the ACE 2 Pro handshake and toolchange pending
+    the user's hardware (Unit 2 Phase C checklist).
+  - Per-slot feed/load/retract lengths only after the user's tube geometry
+    is known.
 
 6. Progress and staleness check (run this first, every session)
 
