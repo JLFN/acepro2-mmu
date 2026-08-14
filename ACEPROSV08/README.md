@@ -21,6 +21,7 @@ https://github.com/BlackFrogKok/BunnyACE
 
 
 - **Multi-Material Support**: Full 4-slot filament management
+- **ACE 2 Pro Support**: protobuf protocol over USB-RS485 adapter, auto-detected
 - **Endless Spool**: Automatic filament switching on runout
 - **Persistent State**: Settings and inventory saved across restarts
 - **Feed Assist**: Advanced filament feeding control
@@ -32,11 +33,20 @@ https://github.com/BlackFrogKok/BunnyACE
 ## 🔧 Hardware Requirements
 
 ### Required Components
-- **Anycubic Color Engine Pro** multi-material unit
+- **Anycubic Color Engine Pro** multi-material unit (ACE Pro or ACE 2 Pro)
 - **Filament Sensors**: 
   - Extruder sensor (at splitter exit)
   - Toolhead sensor (before hotend)
 - **Hotend**: Compatible with filament cutting (recommended)
+
+### ACE 2 Pro Notes
+The ACE 2 Pro uses a completely different wire protocol than the ACE Pro:
+protobuf frames at 230400 baud instead of JSON at 115200 baud, and it
+requires a USB-to-RS485 adapter (CH340 or CH343) wired to its RS485 port,
+while the ACE Pro connects over a plain USB cable. The driver auto-detects
+the model from /dev/serial/by-id when device_version is left at auto
+(ACE 1 appears as usb-ANYCUBIC*, ACE 2 as usb-1a86_USB_Single_Serial*),
+and auto-upgrades the baud rate to 230400 for the ACE 2 Pro.
 
 ### Recommended Hardware
 - **Filament Splitter**: [BAMBULAB filament splitter](https://www.printables.com/model/1133951-v4-toolhead-ideal-for-mmu-for-sv08-and-any-voron-g)
@@ -80,8 +90,11 @@ Add to your `printer.cfg`:
 ### Basic Configuration (ace.cfg)
 ```ini
 [ace]
+#device_version: auto    # auto | ace1 | ace2 (auto-detected from USB id)
 serial: /dev/ttyACM0
 baud: 115200
+#feed_check_len: 100     # ACE 2 Pro feed-check pass threshold (1-255)
+#feed_check_error_len: 90  # ACE 2 Pro feed-check evaluation point (1-255)
 extruder_sensor_pin: ^PC2
 toolhead_sensor_pin: ^PC3
 feed_speed: 50
@@ -135,6 +148,7 @@ Connect the ACE Pro to a regular USB port and configure the sensor pins accordin
 | `ACE_TEST_RUNOUT_SENSOR` | Test sensor states |
 | `ACE_DEBUG` | Debug ACE communication |
 | `ACE_GET_CURRENT_INDEX` | Get currently loaded slot index |
+| `ACE_GET_TEMP` | ACE 2 Pro only: box/PTC/environment temperatures and humidity |
 
 ### Dryer Control
 | Command | Description | Parameters |
