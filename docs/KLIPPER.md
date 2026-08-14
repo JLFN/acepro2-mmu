@@ -41,6 +41,16 @@ Summary:
 
 ## 3. Install the driver
 
+How Klipper loads this driver: when the printer config contains an
+[ace] section, Klipper auto-loads the module klippy/extras/ace.py
+(the shim) — the documented module mechanism is that a config section
+named [my_module] loads klippy/extras/my_module.py via its
+load_config() function (Klipper Code Overview, "Adding a host
+module"). The shim reads the [ace] options, spawns the Rust daemon,
+and binds the driver to Klipper. One consequence: every option in the
+[ace] section must be one the driver actually reads, or Klipper
+refuses to start.
+
 On the Klipper host (the machine running klippy):
 
 1. Build or copy the Rust daemon binary to a path on PATH or
@@ -85,8 +95,22 @@ Every option in config/ace.cfg, with defaults:
 | endless_spool | True | Auto-switch slots on runout |
 | feed_check_len | 100 | ACE 2 feed-check pass threshold (1-255) |
 | feed_check_error_len | 90 | ACE 2 feed-check evaluation point (1-255) |
-| park_hit_count | 5 | Park-to-toolhead hit count |
-| disable_assist_after_toolchange | true | Stop assist after change |
+
+A complete, copy-adaptable printer.cfg integration lives in
+config/printer.example.cfg (it shows the [include ace.cfg] line and
+the two required sensor pins). The driver creates the
+[filament_switch_sensor extruder_sensor] and
+[filament_switch_sensor toolhead_sensor] sections itself from those
+two pins (with pause_on_runout: False) and registers them with
+query_endstops — do not add your own sections with those names.
+
+Options that appear in some older copies of this config but are NOT
+read by the driver (verified against ACEPROSV08/extras/ace.py, and
+Klipper rejects unread [ace] options at load): park_hit_count is
+hardcoded to 5 (ace.py sets self.park_hit_count = 5, never reads the
+option), and disable_assist_after_toolchange does not exist — the
+driver always enables feed assist for the loaded tool after a
+toolchange (ace.py _park_to_toolhead).
 
 Tuning notes:
 
