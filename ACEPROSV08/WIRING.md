@@ -14,8 +14,15 @@ Do not use a direct USB cable for the ACE 2 Pro. It speaks RS485, not USB.
 ## Signal connector pinout
 
 The ACE signal port is a 6-pin Micro-Fit 3.0 2x3P connector. Diagram
-(img/ace2-signal-pinout.png, photo of the physical port:
-img/ace2-port.jpg):
+(img/ace2-signal-pinout.png) plus photos of the physical port and cable:
+
+| Image | Shows |
+|---|---|
+| img/ace2-signal-pinout.png | Pinout diagram with the 6 contact labels |
+| img/ace2-port.jpg | The physical signal port on the ACE |
+| img/hakimio_Ace_to_A_Top.jpg / hakimio_Ace_to_A_bottom.jpg | The RS485 "A" contact wiring on the cable (top and bottom view) |
+| img/hakimio_USB_A_Wiring.jpg | USB-A side wiring of the adapter cable |
+| img/hakimio_ACE_CABLE.jpg | The complete adapter cable |
 
 Front/mating side, clip/latch at the top:
 
@@ -28,9 +35,11 @@ Front/mating side, clip/latch at the top:
       +-------------------+
 ```
 
-WARNING: the 5V pin is shown for identification only. Never connect it.
-Connecting 5V can damage the ACE, the adapter, the printer, or the host
-USB port. Use only the data/signal pins and ground.
+WHICH CONTACTS TO USE: only 3 of the 6 contacts are wired for the ACE 2
+Pro — GND (bottom middle), plus the two data contacts D+ and D- (used as
+RS485 A and B). The 5V contact (bottom right) and the two NC contacts
+(top left, bottom left) are never connected. 5V must never be connected:
+it can damage the ACE, the adapter, the printer, or the host USB port.
 
 ## ACE 2 Pro connection (RS485)
 
