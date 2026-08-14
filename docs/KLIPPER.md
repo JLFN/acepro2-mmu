@@ -155,5 +155,7 @@ See docs/COMMANDS.md for the full reference of every command and macro.
 - Feed assist errors during printing: lower feed_check_len.
 - Sensors not triggering: verify extruder_sensor_pin and
   toolhead_sensor_pin wiring, then run ACE_TEST_RUNOUT_SENSOR.
-- Bench-testing without the printer: use the ace2-mcp MCP server (same
+- Bench-testing without the printer: run the daemon in mock mode —
+  acepro2-mmu --mock — and drive it with the IPC-contract test
+  (tests/test_ipc_contract.py); or use the ace2-mcp MCP server (same
   protocol) to talk to the unit directly over the adapter.

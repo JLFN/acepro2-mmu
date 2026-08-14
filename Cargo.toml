@@ -1,0 +1,25 @@
+[package]
+name = "acepro2-mmu"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Rust driver daemon for the Anycubic ACE 2 Pro multi-material unit on Klipper printers (Voron/VzBot-class)"
+# GPL-3.0: the ACE 2 Pro protocol implementation derives from GPL-3.0
+# sources (ACEPROSV08, hakimio/U1-Ace), so this crate is GPL-3.0.
+license = "GPL-3.0"
+readme = "README.md"
+
+# Standalone project; /data is a multi-project layout.
+[workspace]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+# libudev disabled: port discovery uses /dev/serial/by-id globbing instead,
+# so no system udev dev package is required at build time.
+serialport = { version = "4", default-features = false }
+
+[profile.release]
+strip = true
+lto = true

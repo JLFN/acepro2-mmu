@@ -8,6 +8,17 @@ handoff_written_at_context_usage: ~40 (estimate from chat_history bytes; signals
 handoff_written_at: 2026-08-14T23:55:00Z
 session_id: 01a001fb-5892-74d1-b416-ac736a554d2c
 ---
+--- handoff probe (auto) ---
+=== handoff probe (acepro2-mmu) ===
+--- units completed since plan start (6369a13):
+  (none)
+--- progress diff stat:
+acepro2-mmu-handoff.md | 187 +++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 187 insertions(+)
+--- staleness (last_updated_commit 6369a13 .. HEAD):
+2943a2c docs(handoff): add acepro2-mmu handoff with the Rust driver plan
+--- end handoff probe ---
+
 
 Handoff + executable plan — acepro2-mmu (2026-08-14)
 

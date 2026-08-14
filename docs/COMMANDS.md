@@ -194,6 +194,12 @@ and receives:
 or for queries:
     {"id": 1, "response": {"result": { ... }}}
 
+The daemon binary (acepro2-mmu) accepts --serial <path> (default:
+auto-detect the CH340/CH343 adapter by-id) and --mock (run against an
+in-process scripted ACE for bench-testing without hardware). stdout
+carries only JSON responses; logs go to stderr. Unknown methods and
+disconnected-device errors return {"code": -1, "msg": "..."}.
+
 The same methods are what the ace2-mcp troubleshooting server executes
 over serial, so a unit can be bench-tested before it is connected to the
 printer.
