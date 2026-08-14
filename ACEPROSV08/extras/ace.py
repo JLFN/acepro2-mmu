@@ -1,27 +1,29 @@
-import serial, threading, time, logging, json, struct, queue, traceback, re, glob, os
+import serial, time, logging, json, queue, traceback, os
 from serial import SerialException
-import serial.tools.list_ports
 from . import ace2_protocol
 
-# /dev/serial/by-id patterns used for ACE model auto-detection.
-ACE1_GLOB = '/dev/serial/by-id/usb-ANYCUBIC*'
-ACE2_GLOB = '/dev/serial/by-id/usb-1a86_USB_Single_Serial_*'
+# /dev/serial/by-id vendor prefixes of the CH340/CH343 USB-to-RS485
+# adapters used to talk to the ACE 2 Pro (1a86 = WCH CH340/CH343,
+# wch.cn = WCH with udev-friendly ID). The ACE 2 Pro is the only
+# supported model: this project does not support the ACE Pro (1st gen).
+ACE2_ID_PREFIXES = ('usb-1a86_', 'usb-wch.cn_')
 
 
-def _guess_version_from_path(path):
-    if not path:
+def _find_ace2_port(by_id='/dev/serial/by-id'):
+    """Return the first by-id entry that looks like an ACE 2 Pro
+    USB-to-RS485 adapter, or None."""
+    try:
+        entries = os.listdir(by_id)
+    except OSError:
         return None
-    if 'ANYCUBIC' in path:
-        return 'ace1'
-    if '1a86' in path or 'wch' in path.lower():
-        return 'ace2'
+    for name in sorted(entries):
+        if name.startswith(ACE2_ID_PREFIXES):
+            return os.path.join(by_id, name)
     return None
 
 
 def _default_status_callback(self, response):
-    """Plain (self, response) callback used for the get_status poll, so it
-    works with both the ACE 1 reader (keyword call) and the ACE 2 reader
-    (positional call)."""
+    """Plain (self, response) callback used for the get_status poll."""
     if response is not None and 'result' in response:
         self._info = response['result']
 
@@ -34,57 +36,19 @@ class BunnyAce:
         self.reactor = self.printer.get_reactor()
         self.gcode = self.printer.lookup_object('gcode')
         self._name = config.get_name()
-        self.lock = False
-        self.send_time = None
-        self.read_buffer = bytearray()
         if self._name.startswith('ace '):
             self._name = self._name[4:]
         self.variables = self.printer.lookup_object('save_variables').allVariables
 
-        # device_version: 'auto' | 'ace1' | 'ace2'. Auto picks whichever of
-        # the two USB IDs actually shows up under /dev/serial/by-id.
-        self.device_version = config.get('device_version', 'auto').lower()
-        if self.device_version not in ('auto', 'ace1', 'ace2'):
-            logging.warning("ACE: invalid device_version '%s', using auto",
-                            self.device_version)
-            self.device_version = 'auto'
-
+        # ACE 2 Pro only: the unit is reached over a CH340/CH343
+        # USB-to-RS485 adapter at 230400 baud. Prefer the configured
+        # serial path, otherwise auto-detect the adapter by-id.
         configured_serial = config.get('serial', None)
-        ace1_devices = glob.glob(ACE1_GLOB)
-        ace2_devices = glob.glob(ACE2_GLOB)
-        detected = None
-        if self.device_version == 'ace1':
-            detected = 'ace1'
-            self.serial_name = (ace1_devices[0] if ace1_devices
-                                else configured_serial or '/dev/ttyACM0')
-        elif self.device_version == 'ace2':
-            detected = 'ace2'
-            self.serial_name = (ace2_devices[0] if ace2_devices
-                                else configured_serial or '/dev/ttyACM0')
-        else:  # auto
-            if ace1_devices:
-                detected = 'ace1'
-                self.serial_name = ace1_devices[0]
-            elif ace2_devices:
-                detected = 'ace2'
-                self.serial_name = ace2_devices[0]
-            else:
-                self.serial_name = configured_serial or '/dev/ttyACM0'
-                detected = _guess_version_from_path(self.serial_name) or 'ace1'
-
-        self._is_v2 = (detected == 'ace2')
-        logging.info('ACE: detected %s on %s',
-                     'ACE 2 Pro' if self._is_v2 else 'ACE 1 Pro',
-                     self.serial_name)
-
-        # Baud: honor explicit config, but auto-upgrade 115200 -> 230400
-        # when we detected an ACE 2 so existing configs keep working.
-        configured_baud = config.getint('baud', 115200)
-        if self._is_v2 and configured_baud == 115200:
-            self.baud = ace2_protocol.BAUD
-            logging.info('ACE: overriding baud 115200 -> 230400 for ACE 2 Pro')
-        else:
-            self.baud = configured_baud
+        self.serial_name = (configured_serial or _find_ace2_port()
+                            or '/dev/ttyUSB0')
+        self.baud = ace2_protocol.BAUD
+        logging.info('ACE: ACE 2 Pro on %s @ %d baud',
+                     self.serial_name, self.baud)
         extruder_sensor_pin = config.get('extruder_sensor_pin', None)
         toolhead_sensor_pin = config.get('toolhead_sensor_pin', None)
         self.feed_speed = config.getint('feed_speed', 50)
@@ -104,10 +68,8 @@ class BunnyAce:
         self.endless_spool_in_progress = False
         self.endless_spool_runout_detected = False
 
-        self._callback_map = {}
         self.park_hit_count = 5
         self._feed_assist_index = -1
-        self._request_id = 0
         # v2 transport state (ACE 2 Pro)
         self._v2_seq = 0
         self._v2_callback_map = {}
@@ -240,99 +202,7 @@ class BunnyAce:
             desc=self.cmd_ACE_GET_TEMP_help)
 
 
-    def _calc_crc(self, buffer):
-        _crc = 0xffff
-        for byte in buffer:
-            data = byte
-            data ^= _crc & 0xff
-            data ^= (data & 0x0f) << 4
-            _crc = ((data << 8) | (_crc >> 8)) ^ (data >> 4) ^ (data << 3)
-        return _crc
-
-    def _send_request(self, request):
-        if not 'id' in request:
-            request['id'] = self._request_id
-            self._request_id += 1
-
-        payload = json.dumps(request)
-        payload = bytes(payload, 'utf-8')
-
-        data = bytes([0xFF, 0xAA])
-        data += struct.pack('@H', len(payload))
-        data += payload
-        data += struct.pack('@H', self._calc_crc(payload))
-        data += bytes([0xFE])
-        self._serial.write(data)
-
-
     def _reader(self, eventtime):
-        if self._is_v2:
-            return self._reader_v2(eventtime)
-
-        if self.lock and (self.reactor.monotonic() - self.send_time) > 2:
-            self.lock = False
-            self.read_buffer = bytearray()
-            self.gcode.respond_info(f"timeout {self.reactor.monotonic()}")
-
-        buffer = bytearray()
-        try:
-            raw_bytes = self._serial.read(size=4096)
-        except SerialException:
-            self.gcode.respond_info("Unable to communicate with the ACE PRO" + traceback.format_exc())
-            self.lock = False
-            self.gcode.respond_info('Try reconnecting')
-            self._serial_disconnect()
-            self.connect_timer = self.reactor.register_timer(self._connect, self.reactor.NOW)
-            return self.reactor.NEVER
-
-        if len(raw_bytes):
-            text_buffer = self.read_buffer + raw_bytes
-            i = text_buffer.find(b'\xfe')
-            if i >= 0:
-                buffer = text_buffer
-                self.read_buffer = bytearray()
-            else:
-                self.read_buffer += raw_bytes
-                return eventtime + 0.1
-
-        else:
-            return eventtime + 0.1
-
-        if len(buffer) < 7:
-            return eventtime + 0.1
-
-        if buffer[0:2] != bytes([0xFF, 0xAA]):
-            self.lock = False
-            self.gcode.respond_info("Invalid data from ACE PRO (head bytes)")
-            self.gcode.respond_info(str(buffer))
-            return eventtime + 0.1
-
-        payload_len = struct.unpack('<H', buffer[2:4])[0]
-        logging.info(str(buffer))
-        payload = buffer[4:4 + payload_len]
-
-        crc_data = buffer[4 + payload_len:4 + payload_len + 2]
-        crc = struct.pack('@H', self._calc_crc(payload))
-
-        if len(buffer) < (4 + payload_len + 2 + 1):
-            self.lock = False
-            self.gcode.respond_info(f"Invalid data from ACE PRO (len) {payload_len} {len(buffer)} {crc}")
-            self.gcode.respond_info(str(buffer))
-            return eventtime + 0.1
-
-        if crc_data != crc:
-            self.lock = False
-            self.gcode.respond_info('Invalid data from ACE PRO (CRC)')
-
-        ret = json.loads(payload.decode('utf-8'))
-        id = ret['id']
-        if id in self._callback_map:
-            callback = self._callback_map.pop(id)
-            callback(self=self, response=ret)
-            self.lock = False
-        return eventtime + 0.1
-
-    def _reader_v2(self, eventtime):
         try:
             raw_bytes = self._serial.read(size=4096)
         except SerialException:
@@ -358,7 +228,7 @@ class BunnyAce:
                 response = (decoder(p['payload'])
                             if decoder else {'code': 0, 'msg': ''})
             except Exception as e:
-                logging.error('ACE: v2 decode error for cmd 0x%02X: %s',
+                logging.error('ACE: decode error for cmd 0x%02X: %s',
                               p['cmd'], e)
                 response = {'code': 0, 'msg': ''}
             response['id'] = p['seq']
@@ -366,62 +236,26 @@ class BunnyAce:
                 try:
                     callback(self, response)
                 except Exception as e:
-                    logging.error('ACE: v2 callback error: %s\n%s',
+                    logging.error('ACE: callback error: %s\n%s',
                                   e, traceback.format_exc())
         return eventtime + 0.1
-
-    def _writer(self, eventtime):
-        if self._is_v2:
-            return self._writer_v2(eventtime)
-
-        try:
-            if not self.lock:
-                if not self._queue.empty():
-                    task = self._queue.get()
-                    if task is not None:
-                        id = self._request_id
-                        self._request_id += 1
-                        self._callback_map[id] = task[1]
-                        task[0]['id'] = id
-
-                        self._send_request(task[0])
-                        self.send_time = eventtime
-                        self.lock = True
-                else:
-                    id = self._request_id
-                    self._request_id += 1
-                    self._callback_map[id] = _default_status_callback
-                    self._send_request({"id": id, "method": "get_status"})
-                    self.send_time = eventtime
-                    self.lock = True
-        except serial.serialutil.SerialException as e:
-            logging.info('ACE error: ' + traceback.format_exc())
-            self.lock = False
-            self.gcode.respond_info('Try reconnecting')
-            self._serial_disconnect()
-            self.connect_timer = self.reactor.register_timer(self._connect, self.reactor.NOW)
-            return self.reactor.NEVER
-        except Exception as e:
-            self.gcode.respond_info(str(e))
-            logging.info('ACE: Write error ' + str(e))
-        return eventtime + 0.5
 
     def _next_v2_seq(self):
         self._v2_seq = (self._v2_seq % 0xFFFE) + 1
         return self._v2_seq
 
-    def _send_request_v2(self, request, callback):
+    def _send_request(self, request, callback):
         """Send a v1-style request through the ACE 2 Pro protobuf transport.
 
         The callback, if set, receives a v1-shaped response dict so that
-        code paths shared with ACE 1 (status polling, drying callbacks,
-        feed assist) do not need to change.
+        code paths shared across the driver (status polling, drying
+        callbacks, feed assist) do not need to change.
         """
         if not self._connected or not self._serial:
             return
         encoded = ace2_protocol.encode_v1_request(request)
         if encoded is None:
-            logging.info("ACE: v2 dropped unsupported method '%s'",
+            logging.info("ACE: dropped unsupported method '%s'",
                          request.get('method'))
             return
         cmd, payload, decoder = encoded
@@ -431,20 +265,20 @@ class BunnyAce:
             self._serial.write(
                 ace2_protocol.build_packet(cmd, payload, seq=seq))
         except Exception as e:
-            logging.error("ACE: v2 serial write failed, disconnecting: %s",
+            logging.error("ACE: serial write failed, disconnecting: %s",
                           str(e))
             self._v2_callback_map.pop(seq, None)
             self._connected = False
 
-    def _writer_v2(self, eventtime):
+    def _writer(self, eventtime):
         try:
             if not self._queue.empty():
                 task = self._queue.get()
                 if task is not None:
                     req, cb = task
-                    self._send_request_v2(req, cb)
+                    self._send_request(req, cb)
             else:
-                self._send_request_v2(
+                self._send_request(
                     {'method': 'get_status'}, _default_status_callback)
         except serial.serialutil.SerialException as e:
             logging.info('ACE error: ' + traceback.format_exc())
@@ -602,7 +436,9 @@ class BunnyAce:
             if self.serial_name and os.path.exists(self.serial_name):
                 port = self.serial_name
             if port is None:
-                port = self.find_com_port('ACE')
+                # Re-scan by-id on retry: the adapter may have appeared
+                # after the initial config load.
+                port = _find_ace2_port()
             if port is None:
                 return eventtime + 1
             self.gcode.respond_info('Try connecting')
@@ -616,19 +452,18 @@ class BunnyAce:
                 self._connected = True
                 logging.info('ACE: Connected to ' + port)
                 self.gcode.respond_info(f'ACE: Connected to {port} {eventtime}')
-                if self._is_v2:
-                    self._v2_rx_buf = bytearray()
-                    self._v2_callback_map = {}
-                    self._v2_seq = 0
-                    # Run the ACE 2 handshake synchronously before the
-                    # writer/reader timers start, so neither contends with
-                    # it on the serial port.
-                    self._v2_handshake()
-                    self.send_request(
-                        request={'method': 'set_feed_check',
-                                 'params': {'check_len': self.feed_check_len,
-                                            'error_len': self.feed_check_error_len}},
-                        callback=None)
+                self._v2_rx_buf = bytearray()
+                self._v2_callback_map = {}
+                self._v2_seq = 0
+                # Run the ACE 2 handshake synchronously before the
+                # writer/reader timers start, so neither contends with
+                # it on the serial port.
+                self._v2_handshake()
+                self.send_request(
+                    request={'method': 'set_feed_check',
+                             'params': {'check_len': self.feed_check_len,
+                                        'error_len': self.feed_check_error_len}},
+                    callback=None)
                 self.writer_timer = self.reactor.register_timer(self._writer, self.reactor.NOW)
                 self.reader_timer = self.reactor.register_timer(self._reader, self.reactor.NOW)
                 self.send_request(request={"method": "get_info"},
@@ -1068,13 +903,6 @@ class BunnyAce:
             gcmd.respond_info(f"  - Runout detected: {status['runout_detected']}")
             gcmd.respond_info(f"  - In progress: {status['in_progress']}")
 
-    def find_com_port(self, device_name):
-        com_ports = serial.tools.list_ports.comports()
-        for port, desc, hwid in com_ports:
-            if device_name in desc:
-                return port
-        return None
-
     def cmd_ACE_DEBUG(self, gcmd):
         method = gcmd.get('METHOD')
         params = gcmd.get('PARAMS', '{}')
@@ -1086,7 +914,6 @@ class BunnyAce:
             self.send_request(request = {"method": method, "params": json.loads(params)}, callback = callback)
         except Exception as e:
             self.gcode.respond_info('Error: ' + str(e))
-        #self.gcode.respond_info(str(self.find_com_port('ACE')))
 
 
     def get_status(self, eventtime=None):
@@ -1173,9 +1000,6 @@ class BunnyAce:
                              'humidity (ACE 1 Pro: not available)')
 
     def cmd_ACE_GET_TEMP(self, gcmd):
-        if not self._is_v2:
-            gcmd.respond_info("ACE_GET_TEMP: Not available on ACE 1 Pro")
-            return
         if not self._connected:
             gcmd.respond_info("ACE_GET_TEMP: ACE not connected")
             return

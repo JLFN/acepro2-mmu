@@ -1,12 +1,10 @@
 # ACE 2 Pro Wiring Reference
 
 How to physically connect the Anycubic ACE 2 Pro to a host (this
-machine's USB port or a printer host). The ACE Pro (1st gen) and the
-ACE 2 Pro use different cables:
+machine's USB port or a printer host).
 
 | Model | Required parts |
 |---|---|
-| ACE Pro | Micro-Fit 3.0 2x3P pigtail connector, USB 2.0 cable or USB-A breakout |
 | ACE 2 Pro | Micro-Fit 3.0 2x3P pigtail connector, CH343 (preferred) or CH340/CH341 USB-to-RS485 adapter |
 
 Do not use a direct USB cable for the ACE 2 Pro. It speaks RS485, not USB.
@@ -91,21 +89,11 @@ SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", MODE="0666"
 /dev/ttyUSB0                                     (fallback)
 ```
 
-## ACE Pro connection (USB, for reference)
-
-Wire a USB cable to the same Micro-Fit pigtail:
-
-| USB cable wire | ACE Pro signal connector |
-|---|---|
-| USB D- | D- |
-| USB D+ | D+ |
-| USB GND | GND |
-| USB 5V | Do not connect |
-
 ## Source
 
 Pinout and wiring tables verified from Tareku99's
 SnapmakerU1-Extended-Firmware PR #531 documentation
 (docs/anycubic_ace.md at commit a60e0fc), which cites community
 validation from decay71/multiACE issue #46 for the CH340 USB-to-RS485
-ACE 2 Pro path. Port photo from DnG-Crafts/U1-Ace (images/ACE_PORT.jpg).
+ACE 2 Pro path. Port and cable photos from DnG-Crafts/U1-Ace
+(images/ACE_PORT.jpg) and hakimio/U1-Ace (ace2 branch).

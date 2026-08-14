@@ -1,27 +1,31 @@
-# ACE PRO SV08 - Anycubic Color Engine Pro Driver for Klipper
+# ACE 2 Pro - Anycubic ACE 2 Pro Driver for Klipper
 
-A comprehensive Klipper driver for the Anycubic Color Engine Pro multi-material unit, optimized for SOVOL SV08 and other Klipper-based 3D printers.
+A comprehensive Klipper driver for the Anycubic ACE 2 Pro multi-material
+unit, for generic Klipper-based 3D printers (SOVOL SV08, Voron, and
+others). This project supports the ACE 2 Pro only - the ACE Pro (1st
+gen) is not supported.
 
-## 📋 Table of Contents
+## Table of Contents
 
-- [Features](#-features)
-- [Hardware Requirements](#-hardware-requirements)
-- [Installation](#-installation)
-- [Configuration](#-configuration)
-- [Commands Reference](#-commands-reference)
-- [Endless Spool Feature](#-endless-spool-feature)
-- [Inventory Management](#-inventory-management)
-- [Hardware Setup](#-hardware-setup)
-- [Contributing](#-contributing)
-- [Credits](#-credits)
+- Features
+- Hardware Requirements
+- Installation
+- Configuration
+- Commands Reference
+- Endless Spool Feature
+- Inventory Management
+- Wiring
+- Credits
 
 Base driver fork:
 
 https://github.com/BlackFrogKok/BunnyACE
 
+Features
 
 - **Multi-Material Support**: Full 4-slot filament management
-- **ACE 2 Pro Support**: protobuf protocol over USB-RS485 adapter, auto-detected
+- **ACE 2 Pro Protocol**: protobuf frames at 230400 baud over a
+  CH340/CH343 USB-to-RS485 adapter, auto-detected from /dev/serial/by-id
 - **Endless Spool**: Automatic filament switching on runout
 - **Persistent State**: Settings and inventory saved across restarts
 - **Feed Assist**: Advanced filament feeding control
@@ -30,30 +34,24 @@ https://github.com/BlackFrogKok/BunnyACE
 - **Debug Tools**: Comprehensive diagnostic commands
 - **Seamless Integration**: Native Klipper integration
 
-## 🔧 Hardware Requirements
+## Hardware Requirements
 
 ### Required Components
-- **Anycubic Color Engine Pro** multi-material unit (ACE Pro or ACE 2 Pro)
-- **Filament Sensors**: 
+- **Anycubic ACE 2 Pro** multi-material unit
+- **CH343 (preferred) or CH340/CH341 USB-to-RS485 adapter** wired to the
+  ACE 2 Pro signal port (see Wiring below). A direct USB cable does NOT
+  work with the ACE 2 Pro.
+- **Filament Sensors**:
   - Extruder sensor (at splitter exit)
   - Toolhead sensor (before hotend)
 - **Hotend**: Compatible with filament cutting (recommended)
 
-### ACE 2 Pro Notes
-The ACE 2 Pro uses a completely different wire protocol than the ACE Pro:
-protobuf frames at 230400 baud instead of JSON at 115200 baud, and it
-requires a USB-to-RS485 adapter (CH340 or CH343) wired to its RS485 port,
-while the ACE Pro connects over a plain USB cable. The driver auto-detects
-the model from /dev/serial/by-id when device_version is left at auto
-(ACE 1 appears as usb-ANYCUBIC*, ACE 2 as usb-1a86_USB_Single_Serial*),
-and auto-upgrades the baud rate to 230400 for the ACE 2 Pro.
-
 ### Recommended Hardware
-- **Filament Splitter**: [BAMBULAB filament splitter](https://www.printables.com/model/1133951-v4-toolhead-ideal-for-mmu-for-sv08-and-any-voron-g)
-- **Toolhead**: [Nadir extruder for SV08/Voron](https://www.printables.com/model/1133951-v4-toolhead-ideal-for-mmu-for-sv08-and-any-voron-g)
-- **Cutting Mod**: [Mr Goodman BAMBULAB hotend with cutter](https://www.printables.com/model/1099177-sovol-sv08-head-filament-cutting-mod)
+- **Filament Splitter**: BAMBULAB-compatible splitter for MMU toolheads
+- **Toolhead**: MMU-capable extruder for SV08/Voron class printers
+- **Cutting Mod**: BAMBULAB-style hotend with cutter
 
-## 📦 Installation
+## Installation
 
 ### 1. Clone Repository
 ```bash
@@ -65,6 +63,7 @@ git clone https://github.com/szkrisz/ACEPROSV08.git
 ```bash
 # Link the driver to Klipper extras
 ln -sf ~/ACEPROSV08/extras/ace.py ~/klipper/klippy/extras/ace.py
+ln -sf ~/ACEPROSV08/extras/ace2_protocol.py ~/klipper/klippy/extras/ace2_protocol.py
 
 # Link the configuration file
 ln -sf ~/ACEPROSV08/ace.cfg ~/printer_data/config/ace.cfg
@@ -85,14 +84,12 @@ Add to your `printer.cfg`:
 [include ace.cfg]
 ```
 
-## ⚙️ Configuration
+## Configuration
 
 ### Basic Configuration (ace.cfg)
 ```ini
 [ace]
-#device_version: auto    # auto | ace1 | ace2 (auto-detected from USB id)
-serial: /dev/ttyACM0
-baud: 115200
+#serial: /dev/serial/by-id/usb-1a86_USB_Single_Serial_5B5F070433-if00
 #feed_check_len: 100     # ACE 2 Pro feed-check pass threshold (1-255)
 #feed_check_error_len: 90  # ACE 2 Pro feed-check evaluation point (1-255)
 extruder_sensor_pin: ^PC2
@@ -105,18 +102,18 @@ toolhead_sensor_to_nozzle: 10
 endless_spool: True
 ```
 
-### Pin Configuration
-![Connector Pinout](/img/connector.png)
+The serial path is auto-detected from /dev/serial/by-id (CH340/CH343
+adapter). Set `serial:` explicitly only if your adapter enumerates with
+a non-standard USB id. The baud rate is fixed at 230400 for the ACE 2
+Pro.
 
-Connect the ACE Pro to a regular USB port and configure the sensor pins according to your board layout.
-
-## 🎯 Commands Reference
+## Commands Reference
 
 ### Basic Operations
 | Command | Description | Parameters |
 |---------|-------------|------------|
 | `ACE_CHANGE_TOOL` | Manual tool change | `TOOL=<0-3\|-1>` |
-| `ACE_CHANGE_SPOOL` | Change spool (retract filament back to ACEPRO) | `INDEX=<0-3>` |
+| `ACE_CHANGE_SPOOL` | Change spool (retract filament back to ACE) | `INDEX=<0-3>` |
 | `ACE_FEED` | Feed filament | `INDEX=<0-3> LENGTH=<mm> [SPEED=<mm/s>]` |
 | `ACE_RETRACT` | Retract filament | `INDEX=<0-3> LENGTH=<mm> [SPEED=<mm/s>]` |
 | `ACE_GET_CURRENT_INDEX` | Get current slot | Returns: `-1, 0, 1, 2, 3` |
@@ -148,7 +145,7 @@ Connect the ACE Pro to a regular USB port and configure the sensor pins accordin
 | `ACE_TEST_RUNOUT_SENSOR` | Test sensor states |
 | `ACE_DEBUG` | Debug ACE communication |
 | `ACE_GET_CURRENT_INDEX` | Get currently loaded slot index |
-| `ACE_GET_TEMP` | ACE 2 Pro only: box/PTC/environment temperatures and humidity |
+| `ACE_GET_TEMP` | ACE 2 Pro box/PTC/environment temperatures and humidity |
 
 ### Dryer Control
 | Command | Description | Parameters |
@@ -156,17 +153,19 @@ Connect the ACE Pro to a regular USB port and configure the sensor pins accordin
 | `ACE_START_DRYING` | Start dryer | `TEMP=<°C> [DURATION=<minutes>]` |
 | `ACE_STOP_DRYING` | Stop dryer | - |
 
-## 🔄 Endless Spool Feature
+## Endless Spool Feature
 
-The endless spool feature automatically switches to the next available filament slot when runout is detected, enabling continuous printing across multiple spools.
+The endless spool feature automatically switches to the next available
+filament slot when runout is detected, enabling continuous printing
+across multiple spools.
 
 ### How It Works
-1. **Runout Detection** → Immediate response (no delay)
-2. **Disable Feed Assist** → Stop feeding from empty slot
-3. **Switch Filament** → Feed from next available slot
-4. **Enable Feed Assist** → Resume normal operation
-5. **Update State** → Save new slot index
-6. **Continue Printing** → Seamless continuation
+1. **Runout Detection** -> Immediate response (no delay)
+2. **Disable Feed Assist** -> Stop feeding from empty slot
+3. **Switch Filament** -> Feed from next available slot
+4. **Enable Feed Assist** -> Resume normal operation
+5. **Update State** -> Save new slot index
+6. **Continue Printing** -> Seamless continuation
 
 ### Enable/Disable
 ```gcode
@@ -185,7 +184,7 @@ ACE_ENDLESS_SPOOL_STATUS
 - **Disabled**: Print pauses on runout (standard behavior)
 - **No Available Slots**: Print pauses automatically
 
-## 📊 Inventory Management
+## Inventory Management
 
 Track filament materials, colors, and printing temperatures for each slot.
 
@@ -202,14 +201,6 @@ ACE_SET_SLOT INDEX=1 EMPTY=1
 ```gcode
 # Get all slots as JSON
 ACE_QUERY_SLOTS
-
-# Example response:
-# [
-#   {"status": "ready", "color": [255,0,0], "material": "PLA", "temp": 210},
-#   {"status": "empty", "color": [0,0,0], "material": "", "temp": 0},
-#   {"status": "ready", "color": [0,255,0], "material": "PETG", "temp": 240},
-#   {"status": "empty", "color": [0,0,0], "material": "", "temp": 0}
-# ]
 ```
 
 ### Persistent Storage
@@ -217,48 +208,37 @@ ACE_QUERY_SLOTS
 - Restored on restart
 - Manual save: `ACE_SAVE_INVENTORY`
 
-## 🔌 Hardware Setup
+## Wiring
 
-### Sensor Installation
-1. **Extruder Sensor**: Install at the splitter exit point
-2. **Toolhead Sensor**: Install before the hotend entry
-3. **Wiring**: Connect sensors to configured pins with pullup resistors
+See [WIRING.md](WIRING.md) and the images under `img/` for the full ACE 2
+Pro connection reference. Summary:
 
-### USB Connection
-Connect the ACE Pro unit to your printer's host computer via USB. The driver will automatically detect the device.
+- ACE 2 Pro signal port: 6-pin Micro-Fit 3.0 2x3P. Only 3 contacts are
+  wired: GND, D+, D- (used as RS485 A and B through the adapter).
+- Never connect the 5V contact or the two NC contacts.
+- Adapter GND -> GND, A/485+/D+ -> one data contact, B/485-/D- -> the
+  other. Swap A/B if the unit does not answer.
+- The driver auto-detects the adapter at /dev/serial/by-id (usb-1a86_*).
 
-### Splitter Configuration
-Use a BAMBULAB-compatible filament splitter for optimal performance with the ACE Pro system.
-
-## 🤝 Contributing
-
-Contributions are welcome! Please feel free to submit issues, feature requests, or pull requests.
-
-### Development Setup
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Test thoroughly
-5. Submit a pull request
-
-## 📜 Credits
+## Credits
 
 This project is based on excellent work from:
 
-- **[ACEResearch](https://github.com/printers-for-people/ACEResearch.git)** - Original ACE Pro research
-- **[DuckACE](https://github.com/utkabobr/DuckACE.git)** - Base driver implementation
-- **[BunyAce](https://github.com/BlackFrogKok/BunnyACE)** - Base driver fork
+- **ACEResearch** (printers-for-people/ACEResearch) - Original ACE Pro research
+- **DuckACE** (utkabobr/DuckACE) - Base driver implementation
+- **BunyAce** (BlackFrogKok/BunnyACE) - Base driver fork
+- **hakimio** (hakimio/U1-Ace, ace2 branch) - ACE 2 Pro protobuf protocol
+  implementation and firmware analysis, which this project's ACE 2 Pro
+  transport is ported from
+- **Tareku99 / DnG-Crafts / decay71** - U1/ACE integration and wiring
+  validation
 
-## 📄 License
+## License
 
-This project is licensed under the same terms as the original projects it's based on.
+This project is licensed under the same terms as the original projects
+it's based on.
 
 ---
 
-**⚠️ Note**: This is a work-in-progress driver. Please test thoroughly and report any issues you encounter.
-
-
-
-
-
-
+**Note**: This is a work-in-progress driver. Please test thoroughly and
+report any issues you encounter.
